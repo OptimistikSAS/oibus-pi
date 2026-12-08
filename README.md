@@ -190,8 +190,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) before working on the helper.
 The TypeScript side builds and its unit tests run on any platform (against a fake child process).
 The helper builds on any platform with the .NET 10 SDK (it targets .NET Framework 4.8 through
 Microsoft's reference assemblies package), but only runs on Windows; Node/npm versions are pinned in
-`package.json`'s `engines` field (on Linux/macOS, install with `npm install --force`, since the
-package declares `os: ["win32"]`).
+`package.json`'s `devEngines` field (on Linux/macOS, install with `npm install --force`, since the
+package declares `os: ["win32"]`). They are not pinned in `engines`, which is published and checked when the package
+is installed: pnpm skips an optional dependency whose `engines` do not match, so an exact pin there silently drops the
+package from an application built with another Node version.
 
 ```bash
 npm install                 # dev dependencies (typescript, tsx, @types/node)
