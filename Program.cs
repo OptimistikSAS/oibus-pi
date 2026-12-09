@@ -24,7 +24,7 @@ namespace OIBusPiWindows
     /// The AF SDK keeps one PIServer object per PI Data Archive in the process: logical connections to the same server
     /// share it. It is disconnected when its last logical connection disconnects.
     /// </summary>
-    internal static class Program
+    internal static partial class Program
     {
         private const int DefaultPageSize = 20_000;
         private const long MaxSafeInteger = 9_007_199_254_740_991; // Number.MAX_SAFE_INTEGER on the JavaScript side
@@ -35,8 +35,9 @@ namespace OIBusPiWindows
 
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 16 };
         private static readonly Lazy<AfSdk> Sdk = new Lazy<AfSdk>(AfSdk.Load, LazyThreadSafetyMode.ExecutionAndPublication);
-        private static readonly ConcurrentDictionary<string, object> Connections = new ConcurrentDictionary<string, object>();
+        private static readonly ConcurrentDictionary<string, Connection> Connections = new ConcurrentDictionary<string, Connection>();
         private static readonly Dictionary<object, int> ServerReferences = new Dictionary<object, int>();
+        private static readonly Dictionary<object, int> SystemReferences = new Dictionary<object, int>();
         private static readonly ConcurrentDictionary<string, Task> LastOperationByConnection = new ConcurrentDictionary<string, Task>();
         private static readonly object StdoutLock = new object();
         private static StreamWriter stdout;
@@ -105,6 +106,18 @@ namespace OIBusPiWindows
                     case "read":
                         response = HandleRead(id, request);
                         break;
+                    case "findPoints":
+                        response = HandleFindPoints(id, request);
+                        break;
+                    case "afServer":
+                        response = HandleAfServer(id);
+                        break;
+                    case "afChildren":
+                        response = HandleAfChildren(id, request);
+                        break;
+                    case "afAttributes":
+                        response = HandleAfAttributes(id, request);
+                        break;
                     case "disconnect":
                         Disconnect(id);
                         response = new Dictionary<string, object> { ["ok"] = true };
@@ -164,11 +177,12 @@ namespace OIBusPiWindows
         private static Dictionary<string, object> HandleConnect(string id, Dictionary<string, object> request)
         {
             var timeout = GetMilliseconds(request, "connectionTimeout");
-            if (!Connections.TryGetValue(id, out object server))
+            object server;
+            if (!Connections.TryGetValue(id, out Connection connection))
             {
                 server = (object)Sdk.Value.FindServer(GetString(request, "serverName"));
                 WithTimeout(() => EnsureConnected(server), timeout, $"Connection timed out after {timeout} ms");
-                Connections[id] = server;
+                Connections[id] = new Connection(server, GetString(request, "afServerName"), timeout);
                 lock (ServerReferences)
                 {
                     ServerReferences[server] = ServerReferences.TryGetValue(server, out int count) ? count + 1 : 1;
@@ -176,6 +190,7 @@ namespace OIBusPiWindows
             }
             else
             {
+                server = connection.Server;
                 WithTimeout(() => EnsureConnected(server), timeout, $"Connection timed out after {timeout} ms");
             }
 
@@ -208,10 +223,12 @@ namespace OIBusPiWindows
 
         private static void Disconnect(string id)
         {
-            if (!Connections.TryRemove(id, out object server))
+            if (!Connections.TryRemove(id, out Connection connection))
             {
                 return;
             }
+            ReleaseSystem(connection);
+            var server = connection.Server;
             lock (ServerReferences)
             {
                 var count = ServerReferences.TryGetValue(server, out int references) ? references - 1 : 0;
@@ -252,10 +269,11 @@ namespace OIBusPiWindows
         /// </summary>
         private static Dictionary<string, object> HandleRead(string id, Dictionary<string, object> request)
         {
-            if (!Connections.TryGetValue(id, out object server))
+            if (!Connections.TryGetValue(id, out Connection connection))
             {
-                return new Dictionary<string, object> { ["error"] = "Not connected" };
+                return NotConnected();
             }
+            var server = connection.Server;
             var startTime = GetInstant(request, "startTime");
             var endTime = GetInstant(request, "endTime");
             var points = GetFiltered(request, "points", "name");
@@ -276,6 +294,11 @@ namespace OIBusPiWindows
                 DisconnectServer(server);
                 throw;
             }
+        }
+
+        private static Dictionary<string, object> NotConnected()
+        {
+            return new Dictionary<string, object> { ["error"] = "Not connected" };
         }
 
         private static Dictionary<string, object> Read(
@@ -512,6 +535,16 @@ namespace OIBusPiWindows
                 }
             }
             return result;
+        }
+
+        /// <summary>The strings of a list, null when missing</summary>
+        private static List<string> GetStrings(Dictionary<string, object> request, string key)
+        {
+            if (!request.TryGetValue(key, out var value) || value == null)
+            {
+                return null;
+            }
+            return ((IEnumerable)value).Cast<object>().Select(item => Convert.ToString(item, CultureInfo.InvariantCulture)).ToList();
         }
 
         private static int GetMilliseconds(Dictionary<string, object> request, string key)
