@@ -1,8 +1,8 @@
 # @oibus/pi
 
-A Windows-only npm package that reads the recorded values of a PI Data Archive: a small .NET Framework
-console app driving the AF SDK, plus the TypeScript driver (`src/index.ts`) that spawns and talks to
-it.
+A Windows-only npm package that reads the recorded values of a PI Data Archive, and browses its points
+and the asset hierarchy of a PI AF Server: a small .NET Framework console app driving the AF SDK, plus
+the TypeScript driver (`src/index.ts`) that spawns and talks to it.
 
 The calling process spawns this package's helper itself as a local child process on demand, talks to
 it over a small stdio JSON protocol, and stops it once its last connection is closed.
@@ -30,8 +30,8 @@ grants any right to it. If you redistribute this package, do not add any AVEVA f
   and later (installable on Windows Server 2016 and 2019).
 - **PI AF Client**, installed by the machine's owner under its own agreement with AVEVA. It installs
   the AF SDK in the Global Assembly Cache, where the helper finds it (or else in
-  `%PIHOME%\AF\PublicAssemblies\4.0`), and holds the **known servers table**: the PI Data Archives a
-  connection can name, and the default one.
+  `%PIHOME%\AF\PublicAssemblies\4.0`), and holds the **known servers table**: the PI Data Archives
+  and PI AF Servers a connection can name, and the default ones.
 - A **PI System Access (PSA) licence**: AVEVA requires one for any non-AVEVA program that reads PI
   data (AVEVA Software Schedule PI System, §3.3(b)(iv)).
 - Access rights on the PI Data Archive for the **Windows account running the process** (a PI mapping
@@ -104,12 +104,50 @@ whole read fails: timeout, or a lost connection to the PI Data Archive (PI error
 Each value also has `good`: `false` for a bad value, such as a system digital state. Timestamps are
 ISO 8601 UTC strings with milliseconds.
 
+## Browsing points and PI AF
+
+The browse methods help pick the points to read. `connect()` never connects the PI AF Server: many
+sites have a PI Data Archive alone. The first AF method called on a connection does.
+
+```ts
+const connection = await PiConnection.connect({ serverName: 'MYPISERVER', afServerName: 'MYAFSERVER' });
+
+// Points by exact names, or by name and point source filters (`*` and `?`), with point attributes
+const points = await connection.findPoints({ nameFilter: 'FIC*', sourceFilter: 'OPC', attributes: ['descriptor', 'engunits'] });
+// [{ name: 'FIC101.PV', attributes: { descriptor: 'Pump 3 flow', engunits: 'm3/h' } }, ...]
+
+// The PI AF Server named at connect, or else the default one of the known servers table; null when there is none
+const afServer = await connection.afServer(); // { name: 'MYAFSERVER' }
+
+// One level of the asset hierarchy: the databases (null), the root elements of a database, the child elements then
+// the attributes of an element, the child attributes of an attribute
+const databases = await connection.afChildren(null);
+const children = await connection.afChildren(String.raw`\\MYAFSERVER\Plant\Line 1\Pump 3`);
+// [{ kind: 'attribute', name: 'Flow', path: '\\\\MYAFSERVER\\Plant\\Line 1\\Pump 3|Flow', hasChildren: false, unit: 'm3/h',
+//    valueType: 'Double', dataReference: 'PI Point', piPoint: { name: 'FIC101.PV', server: 'MYPISERVER' } }, ...]
+
+// Every attribute with a PI Point data reference under AF paths (an empty path: all the databases), with its PI point
+const { attributes, unresolved, errors } = await connection.afAttributes([String.raw`\\MYAFSERVER\Plant\Line 1`]);
+```
+
+- `findPoints()` loads the point attributes asked by the same call (`descriptor`, `engunits`,
+  `pointtype`, `pointsource`... see AVEVA's `PICommonPointAttributes`), as text.
+- An AF attribute with a PI Point data reference comes with its `piPoint`, resolved in bulk
+  (`AFAttributeList.GetPIPoint()`, substitution parameters included), and the PI Data Archive holding
+  it, which may not be the connection's.
+- `afAttributes()` walks a database or an element down (its elements, their attributes and child
+  attributes); an element referenced under several parents is walked once, and excluded attributes
+  are left out. The attributes whose point is not found are listed in `unresolved`, the paths that
+  could not be walked in `errors`: the others are still returned.
+- Finding all the points of a large PI Data Archive, or walking a large hierarchy (the PI AF Server is
+  asked one element at a time), takes time: prefer filters and narrow paths.
+
 ## Timeouts
 
-- `connectionTimeout` (ms) of `connect()` and `timeout` (ms) of `recordedValues()`: enforced by the
-  helper. An AF SDK call cannot be cancelled: on expiry the promise rejects right away
-  (`Connection timed out after <n> ms`, `Read timed out after <n> ms`), and the call completes in the
-  background, its result dropped.
+- `connectionTimeout` (ms) of `connect()`, also used to connect the PI AF Server, and `timeout` (ms) of
+  `recordedValues()` and of the browse methods: enforced by the helper. An AF SDK call cannot be
+  cancelled: on expiry the promise rejects right away (`Connection timed out after <n> ms`,
+  `Read timed out after <n> ms`...), and the call completes in the background, its result dropped.
 
 Not set (or 0): no timeout.
 
@@ -124,8 +162,9 @@ commands on different connection ids run concurrently. When stdin closes, the pr
 in-flight work before exiting.
 
 The AF SDK keeps one object per PI Data Archive in a process: connections to the same server share
-it, and it is disconnected when the last of them disconnects. **Connect is idempotent**, and each
-read first connects the server again if it was disconnected.
+it, and it is disconnected when the last of them disconnects. The same goes for the PI AF Server,
+connected by the first AF method called on a connection. **Connect is idempotent**, and each command
+first connects the server again if it was disconnected.
 
 The AF SDK is loaded once, on the first `connect()`, and every type and static member the helper uses
 is checked then: a PI AF Client version without one of them is reported by name
@@ -164,14 +203,18 @@ folder to its `pkg.assets`:
 ## Protocol
 
 Newline-delimited JSON on stdin/stdout, requests/responses correlated by `requestId`. `ok` only ever
-appears on `connect`/`disconnect`; `read` responses carry no `ok` at all — `error`'s presence is the
-only failure signal. Values are sent as `[timestamp, value, good]` arrays (the TypeScript side builds
-the objects). Timeouts are in milliseconds and optional.
+appears on `connect`/`disconnect`; the other responses carry no `ok` at all — `error`'s presence is
+the only failure signal. Values are sent as `[timestamp, value, good]` arrays (the TypeScript side
+builds the objects). Timeouts are in milliseconds and optional; `afServerName` too.
 
 ```jsonc
-{"requestId":"1","command":"connect","id":"<connection-uuid>","serverName":"MYPISERVER","connectionTimeout":15000}
+{"requestId":"1","command":"connect","id":"<connection-uuid>","serverName":"MYPISERVER","connectionTimeout":15000,"afServerName":"MYAFSERVER"}
 {"requestId":"2","command":"read","id":"<connection-uuid>","startTime":"2026-01-01T00:00:00.000Z","endTime":"2026-01-01T01:00:00.000Z","points":[{"name":"SINUSOID"},{"name":"CDT158","filter":"'CDT158' > 50"}],"queries":[{"query":"tag:=BA:*"}],"pageSize":20000,"timeout":60000}
-{"requestId":"3","command":"disconnect","id":"<connection-uuid>"}
+{"requestId":"3","command":"findPoints","id":"<connection-uuid>","nameFilter":"FIC*","sourceFilter":"OPC","attributes":["descriptor"],"timeout":60000}
+{"requestId":"4","command":"afServer","id":"<connection-uuid>"}
+{"requestId":"5","command":"afChildren","id":"<connection-uuid>","path":"\\\\MYAFSERVER\\Plant"}
+{"requestId":"6","command":"afAttributes","id":"<connection-uuid>","paths":["\\\\MYAFSERVER\\Plant\\Line 1"]}
+{"requestId":"7","command":"disconnect","id":"<connection-uuid>"}
 ```
 
 Responses:
@@ -179,8 +222,12 @@ Responses:
 ```jsonc
 {"requestId":"1","ok":true,"info":{"name":"MYPISERVER","version":"3.4.445.688","uniqueId":"..."}}
 {"requestId":"2","points":[{"name":"SINUSOID","point":"SINUSOID","values":[["2026-01-01T00:00:00.000Z",12.5,true]]},{"name":"CDT158","point":"CDT158","filter":"'CDT158' > 50","values":[]}],"notFound":[],"pointsErrors":[],"queries":[{"query":"tag:=BA:*","points":[]}]}
-{"requestId":"3","ok":true}
-{"requestId":"4","error":"[-10734] PINET: Broken Connection"}
+{"requestId":"3","points":[{"name":"FIC101.PV","attributes":{"descriptor":"Pump 3 flow"}}]}
+{"requestId":"4","afServer":{"name":"MYAFSERVER"}}
+{"requestId":"5","nodes":[{"kind":"element","name":"Line 1","path":"\\\\MYAFSERVER\\Plant\\Line 1","hasChildren":true}]}
+{"requestId":"6","attributes":[{"kind":"attribute","name":"Flow","path":"\\\\MYAFSERVER\\Plant\\Line 1\\Pump 3|Flow","hasChildren":false,"piPoint":{"name":"FIC101.PV","server":"MYPISERVER"}}],"unresolved":[],"errors":[]}
+{"requestId":"7","ok":true}
+{"requestId":"8","error":"[-10734] PINET: Broken Connection"}
 ```
 
 ## Development

@@ -24,8 +24,14 @@ export interface PiConnectOptions {
    * default PI Data Archive of that table.
    */
   serverName?: string;
-  /** Time to connect, in ms. Not set or 0: no timeout. */
+  /** Time to connect, in ms. Not set or 0: no timeout. Also the time to connect to the PI AF Server. */
   connectionTimeout?: number;
+  /**
+   * Name of the PI AF Server in the known servers table of PI AF Client on this machine, for the AF methods
+   * (`afServer()`, `afChildren()`, `afAttributes()`). Not set or empty: the default PI AF Server of that table. The PI AF
+   * Server is only connected by the first AF method called, never by `connect()`.
+   */
+  afServerName?: string;
 }
 
 export interface PiReadOptions {
@@ -113,6 +119,74 @@ export interface PiReadResult {
   queries: Array<PiQueryValues>;
 }
 
+/**
+ * The points to find: by exact names (no wildcard; not case-sensitive), or else by a name filter and a point source filter
+ * (`*` and `?` wildcards), all the points when neither is set.
+ */
+export interface PiFindPointsRequest {
+  names?: Array<string>;
+  nameFilter?: string;
+  sourceFilter?: string;
+  /**
+   * The point attributes to return with each point, loaded by the same call, such as `descriptor`, `engunits`, `pointtype`
+   * or `pointsource` (see AVEVA's `PICommonPointAttributes`)
+   */
+  attributes?: Array<string>;
+}
+
+/** A point found, with the point attributes requested, as text (empty when not set) */
+export interface PiPoint {
+  name: string;
+  attributes: Record<string, string>;
+}
+
+export interface PiBrowseOptions {
+  /** Time to answer, in ms. Not set or 0: no timeout. */
+  timeout?: number;
+}
+
+/** The PI AF Server the AF methods browse */
+export interface AfServerInfo {
+  name: string;
+}
+
+export type AfNodeKind = 'database' | 'element' | 'attribute';
+
+/** A database, an element or an attribute of a PI AF Server */
+export interface AfNode {
+  kind: AfNodeKind;
+  name: string;
+  /** Full AF path, such as `\\AFSERVER\Database\Site\Pump 3|Flow`: what `afChildren()` and `afAttributes()` take */
+  path: string;
+  description?: string;
+  /**
+   * Whether it may have children. Always `true` for a database or an element: whether an element has attributes is not
+   * known without loading them.
+   */
+  hasChildren: boolean;
+  /** Element template of an element */
+  template?: string;
+  /** Default unit of measure of an attribute (its abbreviation) */
+  unit?: string;
+  /** .NET type of the value of an attribute, such as `Double` or `Int32` */
+  valueType?: string;
+  /** Data reference of an attribute, such as `PI Point`, `Formula` or `Table Lookup`; not set for a static attribute */
+  dataReference?: string;
+  /** Set for an excluded attribute, which has no value */
+  excluded?: boolean;
+  /** The PI point of an attribute with a PI Point data reference, when found, and the PI Data Archive holding it */
+  piPoint?: { name: string; server?: string };
+}
+
+export interface AfAttributesResult {
+  /** The attributes with a PI Point data reference found, each with its `piPoint` */
+  attributes: Array<AfNode>;
+  /** Paths of the attributes with a PI Point data reference whose point was not found */
+  unresolved: Array<string>;
+  /** The paths that could not be walked (not found, or another kind of AF object), with why */
+  errors: Array<{ path: string; error: string }>;
+}
+
 type RawValue = [string, PiValue, boolean];
 interface RawPointValues {
   point: string;
@@ -120,17 +194,26 @@ interface RawPointValues {
   filter?: string;
   values: Array<RawValue>;
 }
+interface RawPoint {
+  name: string;
+  attributes?: Record<string, string>;
+}
 
 /**
- * `ok` only ever appears on `connect`/`disconnect` responses. `read` responses carry no `ok` at all — `error`'s presence
- * is the only failure signal.
+ * `ok` only ever appears on `connect`/`disconnect` responses. The other responses carry no `ok` at all — `error`'s
+ * presence is the only failure signal. `points` holds values (`read`), or point attributes (`findPoints`).
  */
 interface PiResponse {
   requestId?: string;
   ok?: boolean;
   error?: string;
   info?: PiServerInfo;
-  points?: Array<RawPointValues>;
+  points?: Array<RawPointValues | RawPoint>;
+  afServer?: AfServerInfo | null;
+  nodes?: Array<AfNode>;
+  attributes?: Array<AfNode>;
+  unresolved?: Array<string>;
+  errors?: Array<{ path: string; error: string }>;
   notFound?: Array<string>;
   pointsErrors?: Array<PiPointsError>;
   queries?: Array<{ query: string; filter?: string; points: Array<RawPointValues>; error?: string }>;
@@ -375,7 +458,7 @@ function toPointValues(raw: RawPointValues): PiPointValues {
  */
 export function toReadResult(response: PiResponse): PiReadResult {
   return {
-    points: (response.points ?? []).map(raw => ({
+    points: ((response.points ?? []) as Array<RawPointValues>).map(raw => ({
       name: raw.name ?? raw.point,
       ...(raw.filter !== undefined ? { filter: raw.filter } : {}),
       ...toPointValues(raw)
@@ -416,6 +499,7 @@ export function toHelperRequest(request: PiReadRequest): { points: Array<PiFilte
  * connection run one at a time, in call order; reads on different connections run concurrently.
  *
  * The helper connects with the Windows account running the process (PI trusts or mappings), never with a prompt.
+ * The AF methods browse a PI AF Server, connected by the first of them only: many sites have a PI Data Archive alone.
  */
 export class PiConnection {
   private closed = false;
@@ -437,7 +521,8 @@ export class PiConnection {
         command: 'connect',
         id,
         serverName: options.serverName || undefined,
-        connectionTimeout: options.connectionTimeout
+        connectionTimeout: options.connectionTimeout,
+        afServerName: options.afServerName || undefined
       });
       if (!response.ok) {
         throw new Error(response.error ?? 'Unknown error while connecting');
@@ -459,22 +544,75 @@ export class PiConnection {
    * the PI error message; logging it is left to the caller. After a lost connection, the next read connects again.
    */
   async recordedValues(startTime: string, endTime: string, request: PiReadRequest, options: PiReadOptions = {}): Promise<PiReadResult> {
-    if (this.closed) {
-      throw new Error('Connection is closed');
-    }
-    const response = await this.bridge.send({
+    const response = await this.request({
       command: 'read',
-      id: this.id,
       startTime,
       endTime,
       ...toHelperRequest(request),
       pageSize: options.pageSize,
       timeout: options.timeout
     });
+    return toReadResult(response);
+  }
+
+  /**
+   * The points of exact names, or else matching a name filter and a point source filter (all the points when neither is
+   * set), with the point attributes requested. A name not found is left out. Finding all the points of a large PI Data
+   * Archive takes time: prefer filters, and only the attributes needed.
+   */
+  async findPoints(request: PiFindPointsRequest, options: PiBrowseOptions = {}): Promise<Array<PiPoint>> {
+    const response = await this.request({
+      command: 'findPoints',
+      ...(request.names
+        ? { names: request.names }
+        : { nameFilter: request.nameFilter || undefined, sourceFilter: request.sourceFilter || undefined }),
+      attributes: request.attributes ?? [],
+      timeout: options.timeout
+    });
+    return ((response.points ?? []) as Array<RawPoint>).map(point => ({ name: point.name, attributes: point.attributes ?? {} }));
+  }
+
+  /**
+   * The PI AF Server the AF methods browse (the one named by `afServerName` at connect, or else the default one of the
+   * known servers table), without connecting to it: null when none is named and the table has no default one.
+   */
+  async afServer(): Promise<AfServerInfo | null> {
+    const response = await this.request({ command: 'afServer' });
+    return response.afServer ?? null;
+  }
+
+  /**
+   * The children of an AF object given by its full AF path: the databases of the PI AF Server when the path is null, the
+   * root elements of a database, the child elements then the attributes of an element, the child attributes of an
+   * attribute. The attributes with a PI Point data reference come with their `piPoint`, resolved in bulk.
+   */
+  async afChildren(path: string | null, options: PiBrowseOptions = {}): Promise<Array<AfNode>> {
+    const response = await this.request({ command: 'afChildren', path: path || undefined, timeout: options.timeout });
+    return response.nodes ?? [];
+  }
+
+  /**
+   * The attributes with a PI Point data reference, with their PI point, under AF objects given by their full AF path (an
+   * empty path: all the databases of the PI AF Server). A database or an element is walked down (its elements, their
+   * attributes and child attributes); an attribute gives itself and its child attributes. Excluded attributes are left
+   * out. A path that cannot be walked and an attribute whose point is not found are reported in the result, and the
+   * others are still returned. Walking a large hierarchy takes time: the PI AF Server is asked one element at a time.
+   */
+  async afAttributes(paths: Array<string>, options: PiBrowseOptions = {}): Promise<AfAttributesResult> {
+    const response = await this.request({ command: 'afAttributes', paths, timeout: options.timeout });
+    return { attributes: response.attributes ?? [], unresolved: response.unresolved ?? [], errors: response.errors ?? [] };
+  }
+
+  /** Sends a command of this connection, and rejects with the helper's error when it reports one */
+  private async request(command: Record<string, unknown>): Promise<PiResponse> {
+    if (this.closed) {
+      throw new Error('Connection is closed');
+    }
+    const response = await this.bridge.send({ ...command, id: this.id });
     if (response.error) {
       throw new Error(response.error);
     }
-    return toReadResult(response);
+    return response;
   }
 
   async disconnect(): Promise<void> {

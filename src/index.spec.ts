@@ -402,7 +402,7 @@ describe('PiConnection', () => {
   let spawnMock: ReturnType<typeof mock.fn>;
   const info = { name: 'PISRV1', version: '3.4.445.688', uniqueId: 'b6f3a7c2-0000-0000-0000-000000000001' };
 
-  const connect = async (options?: { serverName?: string; connectionTimeout?: number }) => {
+  const connect = async (options?: Parameters<typeof PiConnection.connect>[0]) => {
     const connectPromise = PiConnection.connect(options);
     lastChild.respond({ ...lastChild.lastRequest(), ok: true, info });
     return connectPromise;
@@ -539,6 +539,127 @@ describe('PiConnection', () => {
     await assert.rejects(connection.recordedValues('2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', {}), {
       message: 'Connection is closed'
     });
+  });
+
+  it('sends the PI AF Server name at connect, when one is given', async () => {
+    await connect({ afServerName: 'AFSRV1' });
+    await connect({ afServerName: '' });
+    assert.deepStrictEqual([lastChild.request(0).afServerName, lastChild.request(1).afServerName], ['AFSRV1', undefined]);
+  });
+
+  it('findPoints() finds points by name with their attributes', async () => {
+    const connection = await connect();
+    const findPromise = connection.findPoints({ names: ['SINUSOID', 'CDT158'], attributes: ['descriptor', 'engunits'] }, { timeout: 5000 });
+    const request = lastChild.lastRequest();
+    assert.deepStrictEqual(request, {
+      command: 'findPoints',
+      id: lastChild.request(0).id,
+      names: ['SINUSOID', 'CDT158'],
+      attributes: ['descriptor', 'engunits'],
+      timeout: 5000,
+      requestId: request.requestId
+    });
+    lastChild.respond({
+      requestId: request.requestId,
+      points: [{ name: 'SINUSOID', attributes: { descriptor: '12 Hour Sine Wave', engunits: '' } }, { name: 'CDT158' }]
+    });
+    assert.deepStrictEqual(await findPromise, [
+      { name: 'SINUSOID', attributes: { descriptor: '12 Hour Sine Wave', engunits: '' } },
+      { name: 'CDT158', attributes: {} }
+    ]);
+  });
+
+  it('findPoints() finds points by name and point source filters, all of them by default', async () => {
+    const connection = await connect();
+    const filtered = connection.findPoints({ nameFilter: 'FIC*', sourceFilter: 'OPC' });
+    const filteredRequest = lastChild.lastRequest();
+    assert.deepStrictEqual(
+      [filteredRequest.names, filteredRequest.nameFilter, filteredRequest.sourceFilter, filteredRequest.attributes],
+      [undefined, 'FIC*', 'OPC', []]
+    );
+    lastChild.respond({ requestId: filteredRequest.requestId });
+    assert.deepStrictEqual(await filtered, []);
+
+    const all = connection.findPoints({ nameFilter: '', attributes: ['pointsource'] });
+    const allRequest = lastChild.lastRequest();
+    assert.deepStrictEqual([allRequest.nameFilter, allRequest.sourceFilter, allRequest.attributes], [undefined, undefined, ['pointsource']]);
+    lastChild.respond({ requestId: allRequest.requestId, points: [{ name: 'A', attributes: { pointsource: 'R' } }] });
+    assert.deepStrictEqual(await all, [{ name: 'A', attributes: { pointsource: 'R' } }]);
+  });
+
+  it('afServer() returns the PI AF Server, or null when there is none', async () => {
+    const connection = await connect();
+    const found = connection.afServer();
+    assert.deepStrictEqual(lastChild.lastRequest().command, 'afServer');
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, afServer: { name: 'AFSRV1' } });
+    assert.deepStrictEqual(await found, { name: 'AFSRV1' });
+
+    const none = connection.afServer();
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, afServer: null });
+    assert.strictEqual(await none, null);
+  });
+
+  it('afChildren() lists the databases, or the children of an AF path', async () => {
+    const connection = await connect();
+    const databases = connection.afChildren(null);
+    const databasesRequest = lastChild.lastRequest();
+    assert.deepStrictEqual([databasesRequest.command, databasesRequest.path, databasesRequest.timeout], ['afChildren', undefined, undefined]);
+    lastChild.respond({ requestId: databasesRequest.requestId, nodes: [{ kind: 'database', name: 'DB', path: '\\\\AF\\DB', hasChildren: true }] });
+    assert.deepStrictEqual(await databases, [{ kind: 'database', name: 'DB', path: '\\\\AF\\DB', hasChildren: true }]);
+
+    const attribute = {
+      kind: 'attribute',
+      name: 'Flow',
+      path: '\\\\AF\\DB\\Pump|Flow',
+      hasChildren: false,
+      unit: 'm3/h',
+      dataReference: 'PI Point',
+      piPoint: { name: 'FIC101.PV', server: 'PISRV1' }
+    };
+    const children = connection.afChildren('\\\\AF\\DB\\Pump', { timeout: 5000 });
+    const childrenRequest = lastChild.lastRequest();
+    assert.deepStrictEqual([childrenRequest.path, childrenRequest.timeout], ['\\\\AF\\DB\\Pump', 5000]);
+    lastChild.respond({ requestId: childrenRequest.requestId, nodes: [attribute] });
+    assert.deepStrictEqual(await children, [attribute]);
+
+    const none = connection.afChildren('\\\\AF\\DB\\Empty');
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId });
+    assert.deepStrictEqual(await none, []);
+  });
+
+  it('afAttributes() returns the attributes with a PI point under AF paths, and what failed', async () => {
+    const connection = await connect();
+    const attribute = { kind: 'attribute', name: 'Flow', path: '\\\\AF\\DB\\Pump|Flow', hasChildren: false, piPoint: { name: 'FIC101.PV' } };
+    const result = connection.afAttributes(['\\\\AF\\DB\\Pump', '\\\\AF\\DB\\Gone'], { timeout: 60000 });
+    const request = lastChild.lastRequest();
+    assert.deepStrictEqual([request.command, request.paths, request.timeout], ['afAttributes', ['\\\\AF\\DB\\Pump', '\\\\AF\\DB\\Gone'], 60000]);
+    lastChild.respond({
+      requestId: request.requestId,
+      attributes: [attribute],
+      unresolved: ['\\\\AF\\DB\\Pump|Speed'],
+      errors: [{ path: '\\\\AF\\DB\\Gone', error: '"\\\\AF\\DB\\Gone" not found on the PI AF Server' }]
+    });
+    assert.deepStrictEqual(await result, {
+      attributes: [attribute],
+      unresolved: ['\\\\AF\\DB\\Pump|Speed'],
+      errors: [{ path: '\\\\AF\\DB\\Gone', error: '"\\\\AF\\DB\\Gone" not found on the PI AF Server' }]
+    });
+
+    const empty = connection.afAttributes([]);
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId });
+    assert.deepStrictEqual(await empty, { attributes: [], unresolved: [], errors: [] });
+  });
+
+  it('the browse methods reject with the error of the helper, and once the connection is closed', async () => {
+    const connection = await connect();
+    const failing = connection.afChildren(null);
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, error: 'No default PI AF Server is set in the known servers table of PI AF Client' });
+    await assert.rejects(failing, { message: 'No default PI AF Server is set in the known servers table of PI AF Client' });
+
+    await disconnect(connection);
+    await assert.rejects(connection.findPoints({}), { message: 'Connection is closed' });
+    await assert.rejects(connection.afServer(), { message: 'Connection is closed' });
+    await assert.rejects(connection.afAttributes([]), { message: 'Connection is closed' });
   });
 
   it('shares one process across two concurrent connections and answers both independently', async () => {
