@@ -15,11 +15,11 @@ import {
   toReadResult
 } from './index';
 
-/** A fake child process good enough to drive readline + event listeners the same way a real one would. */
+/** A fake child process good enough to drive the streams + event listeners the same way a real one would. */
 class FakeChildProcess extends EventEmitter {
   stdout = new PassThrough();
   stderr = new PassThrough();
-  stdin = { write: mock.fn((_chunk: string) => true) };
+  stdin = Object.assign(new EventEmitter(), { write: mock.fn((_chunk: string) => true) });
   kill = mock.fn(() => true);
 
   respond(response: unknown): void {
@@ -199,6 +199,45 @@ describe('extractFromPkgSnapshotIfNeeded', () => {
       throw new Error('EACCES: permission denied, rename');
     });
     assert.throws(() => extractFromPkgSnapshotIfNeeded(bundledPath, tmpDir), /EACCES/);
+  });
+
+  it('removes the other files next to the helper, but not the copy another process is writing', () => {
+    setPkg(true);
+    const extracted = extractFromPkgSnapshotIfNeeded(bundledPath, tmpDir);
+    const folder = path.dirname(extracted);
+    const addFiles = () => {
+      fs.writeFileSync(path.join(folder, 'version.dll'), 'other');
+      fs.writeFileSync(`${extracted}.config`, 'other');
+      fs.mkdirSync(`${extracted}.local`);
+      fs.writeFileSync(path.join(`${extracted}.local`, 'version.dll'), 'other');
+      fs.writeFileSync(`${extracted}.123.tmp`, 'being written');
+    };
+    addFiles();
+    assert.strictEqual(extractFromPkgSnapshotIfNeeded(bundledPath, tmpDir), extracted);
+    assert.deepStrictEqual(fs.readdirSync(folder).sort(), ['OIBusPiWindows.exe', 'OIBusPiWindows.exe.123.tmp']);
+
+    addFiles();
+    fs.rmSync(extracted);
+    extractFromPkgSnapshotIfNeeded(bundledPath, tmpDir);
+    assert.deepStrictEqual(fs.readdirSync(folder).sort(), ['OIBusPiWindows.exe', 'OIBusPiWindows.exe.123.tmp']);
+  });
+
+  it('extracts to a folder of the Windows account by default, not to the temporary one', () => {
+    const originalLocalAppData = process.env.LOCALAPPDATA;
+    setPkg(true);
+    try {
+      process.env.LOCALAPPDATA = path.join(scratchDir, 'local');
+      assert.ok(extractFromPkgSnapshotIfNeeded(bundledPath).startsWith(path.join(scratchDir, 'local', 'oibus-pi')));
+      delete process.env.LOCALAPPDATA;
+      mock.method(os, 'homedir', () => path.join(scratchDir, 'home'));
+      assert.ok(extractFromPkgSnapshotIfNeeded(bundledPath).startsWith(path.join(scratchDir, 'home', 'AppData', 'Local', 'oibus-pi')));
+    } finally {
+      if (originalLocalAppData === undefined) {
+        delete process.env.LOCALAPPDATA;
+      } else {
+        process.env.LOCALAPPDATA = originalLocalAppData;
+      }
+    }
   });
 });
 
@@ -394,6 +433,42 @@ describe('PiBridge', () => {
     assert.strictEqual(bridge.isRunning, true);
     lastChild.respond({ requestId: lastChild.lastRequest().requestId, points: [] });
     await pending;
+  });
+
+  it('reads answers split over several chunks, and several answers in one chunk', async () => {
+    const bridge = createBridge();
+    const first = bridge.send({ command: 'x', id: 'a' });
+    const second = bridge.send({ command: 'x', id: 'b' });
+    const [answer1, answer2] = [0, 1].map(index => Buffer.from(`${JSON.stringify({ requestId: lastChild.request(index).requestId, error: 'é€' })}\r\n`));
+    const all = Buffer.concat([answer1, answer2]);
+    // Cut in the middle of the "é"
+    const cut = all.indexOf(0xc3) + 1;
+    lastChild.stdout.write(all.subarray(0, cut));
+    lastChild.stdout.write(all.subarray(cut));
+    assert.strictEqual((await first).error, 'é€');
+    assert.strictEqual((await second).error, 'é€');
+  });
+
+  it('fails the pending requests, instead of the application, when the helper can no longer be written to', async () => {
+    const bridge = createBridge();
+    const pending = bridge.send({ command: 'x', id: 'a' });
+    lastChild.stdin.emit('error', new Error('write EPIPE'));
+    assert.strictEqual(lastChild.kill.mock.calls.length, 1);
+    lastChild.emit('exit', 3, null);
+    await assert.rejects(pending, { message: 'PI helper exited unexpectedly (code 3, signal null)' });
+  });
+
+  it('fails the pending requests, and replaces the helper, when an answer is too long to be read', async () => {
+    const bridge = createBridge();
+    const pending = bridge.send({ command: 'x', id: 'a' });
+    const failure = assert.rejects(pending, { message: 'PI helper sent an answer that cannot be read: line longer than 500000000 bytes' });
+    const chunk = Buffer.alloc(100_000_000, 'a');
+    for (let i = 0; i < 6; i++) {
+      lastChild.stdout.write(chunk);
+    }
+    await failure;
+    assert.strictEqual(lastChild.kill.mock.calls.length, 1);
+    assert.strictEqual(bridge.isRunning, false);
   });
 });
 
@@ -706,5 +781,132 @@ describe('PiConnection', () => {
 
     await connect();
     assert.strictEqual(spawnMock.mock.calls.length, 2, 'a fresh process is spawned for the next connection');
+  });
+
+  it('uses another process for the new connections when the helper gave up on a call still running in it', async () => {
+    const connection = await connect();
+    const firstChild = lastChild;
+    const failing = connection.afChildren(null, { timeout: 1000 });
+    firstChild.respond({ requestId: firstChild.lastRequest().requestId, error: 'timed out', abandoned: true });
+    await assert.rejects(failing, { message: 'timed out' });
+    await connect();
+    assert.strictEqual(spawnMock.mock.calls.length, 2);
+    const disconnected = connection.disconnect();
+    firstChild.respond({ requestId: firstChild.lastRequest().requestId, ok: true });
+    await disconnected;
+    assert.strictEqual(firstChild.kill.mock.calls.length, 1);
+  });
+
+  describe('when a call does not return', () => {
+    beforeEach(() => {
+      mock.timers.enable({ apis: ['setTimeout'] });
+    });
+
+    afterEach(() => {
+      mock.timers.reset();
+    });
+
+    it('gives up its connection, and uses another process for the new ones', async () => {
+      const connection = await connect();
+      const other = await connect();
+      const firstChild = lastChild;
+      const id = firstChild.request(0).id;
+
+      const stuck = assert.rejects(connection.recordedValues('2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', { points: ['A'] }, { timeout: 30_000 }), { message: 'Read timed out after 30000 ms: the AF SDK does not respond' });
+      mock.timers.tick(35_000 - 1);
+      assert.strictEqual(firstChild.stdin.write.mock.calls.length, 3, 'still waiting');
+      mock.timers.tick(1);
+      await stuck;
+      assert.deepStrictEqual(firstChild.lastRequest(), { command: 'disconnect', id }, 'closed should the call end after all');
+      await assert.rejects(connection.recordedValues('2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', { points: ['A'] }, { timeout: 30_000 }), { message: 'Not connected' });
+
+      // The other connection still works, on the same process
+      const answered = other.recordedValues('2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', { points: ['A'] }, { timeout: 30_000 });
+      firstChild.respond({ requestId: firstChild.lastRequest().requestId, points: [] });
+      await answered;
+
+      const replacement = await connect();
+      assert.strictEqual(spawnMock.mock.calls.length, 2);
+      const secondChild = lastChild;
+
+      // Not waited for: the helper would not answer
+      await connection.disconnect();
+      assert.strictEqual(firstChild.kill.mock.calls.length, 0, 'still used by the other connection');
+      const otherDisconnect = other.disconnect();
+      firstChild.respond({ requestId: firstChild.lastRequest().requestId, ok: true });
+      await otherDisconnect;
+      assert.strictEqual(firstChild.kill.mock.calls.length, 1, 'stopped with its last connection');
+      assert.strictEqual(secondChild.kill.mock.calls.length, 0);
+      await disconnect(replacement);
+      assert.strictEqual(secondChild.kill.mock.calls.length, 1);
+    });
+
+    it('counts the time of a call from the end of the previous one of its connection', async () => {
+      const connection = await connect();
+      const first = connection.recordedValues('2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', { points: ['A'] }, { timeout: 30_000 });
+      const second = connection.recordedValues('2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', { points: ['A'] }, { timeout: 30_000 });
+      mock.timers.tick(35_000 - 1);
+      lastChild.respond({ requestId: lastChild.request(1).requestId, points: [] });
+      await first;
+      mock.timers.tick(35_000 - 1);
+      lastChild.respond({ requestId: lastChild.request(2).requestId, points: [] });
+      await second;
+    });
+
+    it('starts the stall timeout again, but not the timeout, each time the helper tells it goes on', async () => {
+      const connection = await connect();
+      const stalling = connection.recordedValues('2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', { points: ['A'] }, { stallTimeout: 30_000 });
+      const { requestId } = lastChild.lastRequest();
+      assert.strictEqual(lastChild.lastRequest().stallTimeout, undefined, 'applied by the driver, not by the helper');
+      for (let point = 0; point < 5; point++) {
+        mock.timers.tick(35_000 - 1);
+        lastChild.respond({ requestId, progress: true });
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      lastChild.respond({ requestId, points: [] });
+      await stalling;
+
+      const limited = assert.rejects(connection.recordedValues('2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', { points: ['A'] }, { timeout: 30_000 }), {
+        message: 'Read timed out after 30000 ms: the AF SDK does not respond'
+      });
+      mock.timers.tick(20_000);
+      lastChild.respond({ requestId: lastChild.lastRequest().requestId, progress: true });
+      await new Promise(resolve => setImmediate(resolve));
+      mock.timers.tick(15_000);
+      await limited;
+    });
+
+    it('applies the timeouts of connect() and of the browse methods', async () => {
+      const connecting = assert.rejects(PiConnection.connect({ connectionTimeout: 1000 }), {
+        message: 'Connection timed out after 1000 ms: the AF SDK does not respond'
+      });
+      mock.timers.tick(6000);
+      await connecting;
+      assert.strictEqual(lastChild.kill.mock.calls.length, 1);
+
+      for (const [browse, what] of [
+        [(connection: PiConnection) => connection.findPoints({}, { stallTimeout: 1000 }), 'Point search'],
+        [(connection: PiConnection) => connection.afChildren(null, { stallTimeout: 1000 }), 'AF browse'],
+        [(connection: PiConnection) => connection.afAttributes([''], { stallTimeout: 1000 }), 'AF search']
+      ] as const) {
+        const connection = await connect();
+        const browsing = assert.rejects(browse(connection), { message: `${what} timed out: PI did not give anything for 1000 ms` });
+        mock.timers.tick(6000);
+        await browsing;
+      }
+    });
+
+    it('does not wait for it more than 10 s to disconnect', async () => {
+      const connection = await connect();
+      const other = await connect();
+      const running = assert.rejects(connection.recordedValues('2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', { points: ['A'] }, { timeout: 30_000 }), { message: /^Connection closed before / });
+      const disconnected = connection.disconnect();
+      mock.timers.tick(10_000);
+      await disconnected;
+      await running;
+      assert.strictEqual(lastChild.kill.mock.calls.length, 0, 'still used by the other connection');
+      await disconnect(other);
+      assert.strictEqual(lastChild.kill.mock.calls.length, 1);
+    });
   });
 });

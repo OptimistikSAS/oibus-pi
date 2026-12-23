@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -22,21 +23,31 @@ namespace OIBusPiWindows
     /// written as UTF-8 explicitly: the console code page would otherwise garble non-ASCII point names.
     ///
     /// The AF SDK keeps one PIServer object per PI Data Archive in the process: logical connections to the same server
-    /// share it. It is disconnected when its last logical connection disconnects.
+    /// share it. It is disconnected when its last logical connection disconnects, or when it is broken (see UseServer).
     /// </summary>
     internal static partial class Program
     {
         private const int DefaultPageSize = 20_000;
         private const long MaxSafeInteger = 9_007_199_254_740_991; // Number.MAX_SAFE_INTEGER on the JavaScript side
 
-        // PI network errors after which the connection to the server is unusable: the server is disconnected, and the next
-        // command connects it again.
+        // The longest response sent, in bytes: a JavaScript string cannot hold much more (about 512 million characters), and
+        // the caller needs several times that memory to parse it
+        internal const int MaxResponseLength = 256_000_000;
+
+        // How long the commands still running may take to end once stdin is closed
+        private const int DrainTimeoutMs = 30_000;
+
+        // How long a command that timed out may take to stop, between two calls to the AF SDK
+        private const int StopTimeoutMs = 1_000;
+
+        // PI network errors after which the connection to the server is unusable: the server is disconnected (see UseServer),
+        // and the next command connects it again.
         private static readonly string[] ConnectionErrorCodes = { "[-10722]", "[-10723]", "[-10733]", "[-10734]" };
 
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue, RecursionLimit = 16 };
         private static readonly Lazy<AfSdk> Sdk = new Lazy<AfSdk>(AfSdk.Load, LazyThreadSafetyMode.ExecutionAndPublication);
         private static readonly ConcurrentDictionary<string, Connection> Connections = new ConcurrentDictionary<string, Connection>();
-        private static readonly Dictionary<object, int> ServerReferences = new Dictionary<object, int>();
+        private static readonly Dictionary<object, SharedServer> Servers = new Dictionary<object, SharedServer>();
         private static readonly Dictionary<object, int> SystemReferences = new Dictionary<object, int>();
         private static readonly ConcurrentDictionary<string, Task> LastOperationByConnection = new ConcurrentDictionary<string, Task>();
         private static readonly object StdoutLock = new object();
@@ -44,6 +55,11 @@ namespace OIBusPiWindows
 
         private static int Main()
         {
+            // A command blocks its threads for as long as PI takes to answer. Past its minimum, the thread pool only adds about
+            // one thread per second: with one thread per CPU (the default), a few slow servers would hold back all the others.
+            ThreadPool.GetMinThreads(out var minWorkerThreads, out var minCompletionPortThreads);
+            ThreadPool.SetMinThreads(Math.Max(minWorkerThreads, 64), minCompletionPortThreads);
+
             var utf8 = new UTF8Encoding(false);
             using (var stdin = new StreamReader(Console.OpenStandardInput(), utf8))
             using (stdout = new StreamWriter(Console.OpenStandardOutput(), utf8))
@@ -57,12 +73,22 @@ namespace OIBusPiWindows
                     }
                 }
                 // Drain everything chained per connection before exiting: a short-lived piped run could otherwise hit stdin EOF
-                // and return before its own dispatched work executed.
-                Task.WaitAll(LastOperationByConnection.Values.ToArray());
-            }
-            foreach (var id in Connections.Keys.ToList())
-            {
-                Disconnect(id);
+                // and return before its own dispatched work executed. PI may never answer, though: past the time limit the
+                // process kills itself, or it would outlive the application that started it.
+                var drain = Task.WhenAll(LastOperationByConnection.Values.ToArray()).ContinueWith(
+                    _ =>
+                    {
+                        foreach (var id in Connections.Keys.ToList())
+                        {
+                            Disconnect(id);
+                        }
+                    },
+                    TaskScheduler.Default
+                );
+                if (Task.WaitAny(new[] { drain }, DrainTimeoutMs) < 0)
+                {
+                    Process.GetCurrentProcess().Kill();
+                }
             }
             return 0;
         }
@@ -84,16 +110,27 @@ namespace OIBusPiWindows
                 return;
             }
 
-            LastOperationByConnection.AddOrUpdate(
-                id,
-                _ => Task.Run(() => ProcessRequest(request, requestId)),
-                (_, previous) => previous.ContinueWith(_ => ProcessRequest(request, requestId), TaskScheduler.Default)
+            // Only the thread reading stdin adds operations
+            var previous = LastOperationByConnection.TryGetValue(id, out var last) ? last : Task.CompletedTask;
+            var operation = previous.ContinueWith(_ => ProcessRequest(request, requestId), TaskScheduler.Default);
+            LastOperationByConnection[id] = operation;
+            // Forgotten once done, unless another command follows it: connection ids are never reused
+            operation.ContinueWith(
+                done => ((ICollection<KeyValuePair<string, Task>>)LastOperationByConnection).Remove(new KeyValuePair<string, Task>(id, done)),
+                TaskScheduler.Default
             );
         }
 
         private static void ProcessRequest(Dictionary<string, object> request, string requestId)
         {
             Dictionary<string, object> response;
+            var operation = new Operation(() =>
+            {
+                if (requestId != null)
+                {
+                    WriteResponse(new Dictionary<string, object> { ["progress"] = true }, requestId);
+                }
+            });
             try
             {
                 var command = GetString(request, "command");
@@ -104,19 +141,19 @@ namespace OIBusPiWindows
                         response = HandleConnect(id, request);
                         break;
                     case "read":
-                        response = HandleRead(id, request);
+                        response = HandleRead(id, request, operation);
                         break;
                     case "findPoints":
-                        response = HandleFindPoints(id, request);
+                        response = HandleFindPoints(id, request, operation);
                         break;
                     case "afServer":
                         response = HandleAfServer(id);
                         break;
                     case "afChildren":
-                        response = HandleAfChildren(id, request);
+                        response = HandleAfChildren(id, request, operation);
                         break;
                     case "afAttributes":
-                        response = HandleAfAttributes(id, request);
+                        response = HandleAfAttributes(id, request, operation);
                         break;
                     case "disconnect":
                         Disconnect(id);
@@ -136,16 +173,34 @@ namespace OIBusPiWindows
 
         private static void WriteResponse(Dictionary<string, object> response, string requestId)
         {
-            if (requestId != null)
+            string json;
+            try
             {
-                response["requestId"] = requestId;
+                json = Serialize(response, requestId);
+                if (Encoding.UTF8.GetByteCount(json) > MaxResponseLength)
+                {
+                    json = Serialize(Failure(Operation.ResultTooLarge()), requestId);
+                }
             }
-            var json = Json.Serialize(response);
+            catch (Exception ex)
+            {
+                // Always answered: the caller would otherwise wait for this response forever
+                json = Serialize(Failure(ex), requestId);
+            }
             lock (StdoutLock)
             {
                 stdout.WriteLine(json);
                 stdout.Flush();
             }
+        }
+
+        private static string Serialize(Dictionary<string, object> response, string requestId)
+        {
+            if (requestId != null)
+            {
+                response["requestId"] = requestId;
+            }
+            return Json.Serialize(response);
         }
 
         /// <summary>
@@ -154,7 +209,12 @@ namespace OIBusPiWindows
         /// </summary>
         private static Dictionary<string, object> Failure(Exception ex)
         {
-            return new Dictionary<string, object> { ["error"] = Message(ex) };
+            var response = new Dictionary<string, object> { ["error"] = Message(ex) };
+            if (ex is CommandTimeoutException timeout && timeout.Abandoned)
+            {
+                response["abandoned"] = true;
+            }
+            return response;
         }
 
         private static string Message(Exception ex)
@@ -164,6 +224,7 @@ namespace OIBusPiWindows
                 ex = aggregate.InnerExceptions[0];
             }
             var meaningful = ex is AfSdkException
+                || ex is CommandFailedException
                 || ex is TimeoutException
                 || (ex.GetType().Namespace ?? "").StartsWith("OSIsoft.", StringComparison.Ordinal)
                 || ex.Message.StartsWith("[-", StringComparison.Ordinal);
@@ -182,15 +243,20 @@ namespace OIBusPiWindows
             {
                 server = (object)Sdk.Value.FindServer(GetString(request, "serverName"));
                 WithTimeout(() => EnsureConnected(server), timeout, $"Connection timed out after {timeout} ms");
-                Connections[id] = new Connection(server, GetString(request, "afServerName"), timeout);
-                lock (ServerReferences)
+                lock (Servers)
                 {
-                    ServerReferences[server] = ServerReferences.TryGetValue(server, out int count) ? count + 1 : 1;
+                    if (!Servers.TryGetValue(server, out var shared))
+                    {
+                        shared = new SharedServer(server);
+                        Servers[server] = shared;
+                    }
+                    shared.References++;
+                    Connections[id] = new Connection(shared, GetString(request, "afServerName"), timeout);
                 }
             }
             else
             {
-                server = connection.Server;
+                server = connection.Shared.Server;
                 WithTimeout(() => EnsureConnected(server), timeout, $"Connection timed out after {timeout} ms");
             }
 
@@ -228,32 +294,81 @@ namespace OIBusPiWindows
                 return;
             }
             ReleaseSystem(connection);
-            var server = connection.Server;
-            lock (ServerReferences)
+            var shared = connection.Shared;
+            lock (Servers)
             {
-                var count = ServerReferences.TryGetValue(server, out int references) ? references - 1 : 0;
-                if (count > 0)
+                shared.References--;
+                if (shared.References > 0)
                 {
-                    ServerReferences[server] = count;
                     return;
                 }
-                ServerReferences.Remove(server);
+                Servers.Remove(shared.Server);
             }
-            DisconnectServer(server);
+            DisconnectServer(shared.Server);
+        }
+
+        /// <summary>
+        /// Runs a command on a PI Data Archive that others may be using at the same time. When it fails on a lost connection,
+        /// the server has to be disconnected before it can be connected again, which would also fail the other commands: a
+        /// slow call is reported as such (-10722) while they still get their answers. So it is disconnected:
+        /// - at once when no other command uses it, or when this one started after another had already lost the connection;
+        /// - otherwise once the last command using it ends, unless one of them succeeded meanwhile.
+        /// </summary>
+        private static T UseServer<T>(SharedServer shared, Func<T> command)
+        {
+            bool alreadyBroken;
+            lock (shared)
+            {
+                shared.Running++;
+                alreadyBroken = shared.Broken;
+            }
+            var succeeded = false;
+            var lost = false;
+            try
+            {
+                var result = command();
+                succeeded = true;
+                return result;
+            }
+            catch (Exception ex) when (IsConnectionError(ex))
+            {
+                lost = true;
+                throw;
+            }
+            finally
+            {
+                // Under the lock, so that no command starts on a connection about to be closed
+                lock (shared)
+                {
+                    shared.Running--;
+                    shared.Broken = lost || (shared.Broken && !succeeded);
+                    if (shared.Broken && (shared.Running == 0 || (lost && alreadyBroken)))
+                    {
+                        shared.Broken = false;
+                        DisconnectServer(shared.Server);
+                    }
+                }
+            }
         }
 
         private static void DisconnectServer(object serverObject)
         {
+            // Held for long only by a connection in progress, which may never end: there is then nothing to disconnect
+            if (!Monitor.TryEnter(serverObject, StopTimeoutMs))
+            {
+                return;
+            }
             try
             {
-                lock (serverObject)
-                {
-                    ((dynamic)serverObject).Disconnect();
-                }
+                ((dynamic)serverObject).Disconnect();
             }
             catch (Exception)
             {
                 // Best effort: the connection may already be gone
+            }
+            finally
+            {
+                Monitor.Exit(serverObject);
             }
         }
 
@@ -264,16 +379,16 @@ namespace OIBusPiWindows
         ///
         /// A bulk call takes one filter for all its points: the named points are read in one bulk call per distinct filter
         /// (one call when no point has a filter), and each query in its own call. A group or a query that fails is reported
-        /// in the response, and the others are still read. A lost connection to the server fails the whole read, and
-        /// disconnects the server: the next command connects it again.
+        /// in the response, and the others are still read. A lost connection to the server fails the whole read: the server
+        /// is disconnected (see UseServer), and the next command connects it again.
         /// </summary>
-        private static Dictionary<string, object> HandleRead(string id, Dictionary<string, object> request)
+        private static Dictionary<string, object> HandleRead(string id, Dictionary<string, object> request, Operation operation)
         {
             if (!Connections.TryGetValue(id, out Connection connection))
             {
                 return NotConnected();
             }
-            var server = connection.Server;
+            var server = connection.Shared.Server;
             var startTime = GetInstant(request, "startTime");
             var endTime = GetInstant(request, "endTime");
             var points = GetFiltered(request, "points", "name");
@@ -281,19 +396,15 @@ namespace OIBusPiWindows
             var pageSize = GetMilliseconds(request, "pageSize");
             var timeout = GetMilliseconds(request, "timeout");
 
-            try
-            {
-                return WithTimeout(
-                    () => Read(server, startTime, endTime, points, queries, pageSize > 0 ? pageSize : DefaultPageSize),
+            return UseServer(
+                connection.Shared,
+                () => WithTimeout(
+                    () => Read(server, startTime, endTime, points, queries, pageSize > 0 ? pageSize : DefaultPageSize, operation),
                     timeout,
-                    $"Read timed out after {timeout} ms"
-                );
-            }
-            catch (Exception ex) when (IsConnectionError(ex))
-            {
-                DisconnectServer(server);
-                throw;
-            }
+                    $"Read timed out after {timeout} ms",
+                    operation
+                )
+            );
         }
 
         private static Dictionary<string, object> NotConnected()
@@ -307,11 +418,13 @@ namespace OIBusPiWindows
             DateTime endTime,
             List<KeyValuePair<string, string>> points,
             List<KeyValuePair<string, string>> queries,
-            int pageSize
+            int pageSize,
+            Operation operation
         )
         {
             var sdk = Sdk.Value;
             EnsureConnected(server);
+            operation.Step();
 
             var found = new List<object>();
             var notFound = new List<string>();
@@ -326,9 +439,17 @@ namespace OIBusPiWindows
                     var pointObjects = sdk.FindPointsByName(server, names);
                     // PI point names are not case-sensitive: the server returns its own spelling
                     var foundNames = new HashSet<string>(pointObjects.Select(point => (string)((dynamic)point).Name), StringComparer.OrdinalIgnoreCase);
-                    var valuesByPoint = sdk.RecordedValues(pointObjects, startTime, endTime, pageSize, filter)
-                        .GroupBy(entry => entry.Key, StringComparer.OrdinalIgnoreCase)
-                        .ToDictionary(entries => entries.Key, entries => entries.First(), StringComparer.OrdinalIgnoreCase);
+                    operation.Step();
+                    // The name of each point as spelled by the server, and its values
+                    var valuesByPoint = new Dictionary<string, KeyValuePair<string, List<object>>>(StringComparer.OrdinalIgnoreCase);
+                    sdk.RecordedValues(pointObjects, startTime, endTime, pageSize, filter, (point, values) =>
+                    {
+                        operation.Step();
+                        if (!valuesByPoint.ContainsKey(point))
+                        {
+                            valuesByPoint[point] = new KeyValuePair<string, List<object>>(point, PointValues(point, values, operation));
+                        }
+                    });
                     foreach (var name in names)
                     {
                         if (!foundNames.Contains(name))
@@ -339,14 +460,15 @@ namespace OIBusPiWindows
                             }
                             continue;
                         }
-                        var result = valuesByPoint.TryGetValue(name, out var entry)
-                            ? PointValues(entry, name)
-                            : new Dictionary<string, object> { ["name"] = name, ["point"] = name, ["values"] = new object[0] };
-                        WithFilter(result, filter);
-                        found.Add(result);
+                        if (!valuesByPoint.TryGetValue(name, out var point))
+                        {
+                            point = new KeyValuePair<string, List<object>>(name, new List<object>());
+                        }
+                        var result = new Dictionary<string, object> { ["name"] = name, ["point"] = point.Key, ["values"] = point.Value };
+                        found.Add(WithFilter(result, filter));
                     }
                 }
-                catch (Exception ex) when (!IsConnectionError(ex))
+                catch (Exception ex) when (!FailsCommand(ex))
                 {
                     pointsErrors.Add(WithFilter(new Dictionary<string, object> { ["names"] = names, ["error"] = Message(ex) }, filter));
                 }
@@ -359,11 +481,16 @@ namespace OIBusPiWindows
                 try
                 {
                     var pointObjects = sdk.FindPointsByQuery(server, query.Key);
-                    queryResult["points"] = sdk.RecordedValues(pointObjects, startTime, endTime, pageSize, query.Value)
-                        .Select(entry => PointValues(entry, null))
-                        .ToList();
+                    operation.Step();
+                    var queryPoints = new List<object>();
+                    sdk.RecordedValues(pointObjects, startTime, endTime, pageSize, query.Value, (point, values) =>
+                    {
+                        operation.Step();
+                        queryPoints.Add(new Dictionary<string, object> { ["point"] = point, ["values"] = PointValues(point, values, operation) });
+                    });
+                    queryResult["points"] = queryPoints;
                 }
-                catch (Exception ex) when (!IsConnectionError(ex))
+                catch (Exception ex) when (!FailsCommand(ex))
                 {
                     queryResult["points"] = new object[0];
                     queryResult["error"] = Message(ex);
@@ -390,20 +517,18 @@ namespace OIBusPiWindows
         }
 
         /// <summary>The values of a point, each as [timestamp, value, good]</summary>
-        private static Dictionary<string, object> PointValues(KeyValuePair<string, IEnumerable> entry, string requestedName)
+        private static List<object> PointValues(string point, IEnumerable values, Operation operation)
         {
-            var values = new List<object>();
-            foreach (dynamic value in entry.Value)
+            operation.AddLength(point.Length);
+            var result = new List<object>();
+            foreach (dynamic value in values)
             {
                 DateTime timestamp = value.Timestamp.UtcTime;
-                object raw = value.Value;
+                object raw = ToJson((object)value.Value);
                 bool good = value.IsGood;
-                values.Add(new[] { FormatInstant(timestamp), ToJson(raw), good });
-            }
-            var result = new Dictionary<string, object> { ["point"] = entry.Key, ["values"] = values };
-            if (requestedName != null)
-            {
-                result["name"] = requestedName;
+                result.Add(new[] { FormatInstant(timestamp), raw, good });
+                // The least it takes: a timestamp of 24 characters, "true", a character of value and the punctuation
+                operation.AddLength(35 + (raw is string text ? text.Length : 0));
             }
             return result;
         }
@@ -465,7 +590,18 @@ namespace OIBusPiWindows
             return ConnectionErrorCodes.Any(code => text.Contains(code));
         }
 
-        private static T WithTimeout<T>(Func<T> action, int timeoutMs, string timeoutMessage)
+        /// <summary>Whether an error fails a whole command, even when only a part of it met it</summary>
+        private static bool FailsCommand(Exception ex)
+        {
+            return ex is CommandFailedException || IsConnectionError(ex);
+        }
+
+        /// <summary>
+        /// Runs an action for a limited time. An AF SDK call cannot be interrupted: past the timeout, the operation (if any)
+        /// is told to stop before its next call. When it does not within a second, it is abandoned: it goes on in the
+        /// background, its result dropped, and the caller is told (see CommandTimeoutException).
+        /// </summary>
+        private static T WithTimeout<T>(Func<T> action, int timeoutMs, string timeoutMessage, Operation operation = null)
         {
             if (timeoutMs <= 0)
             {
@@ -476,9 +612,10 @@ namespace OIBusPiWindows
             {
                 if (!task.Wait(timeoutMs))
                 {
-                    // The AF SDK call cannot be cancelled: it completes in the background, and its result is dropped
+                    operation?.Stop();
+                    var ended = Task.WaitAny(new Task[] { task }, operation == null ? 0 : StopTimeoutMs) >= 0;
                     task.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-                    throw new TimeoutException(timeoutMessage);
+                    throw new CommandTimeoutException(timeoutMessage, !ended);
                 }
                 return task.Result;
             }

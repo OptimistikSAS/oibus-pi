@@ -91,7 +91,7 @@ gives its own entry, with its `filter`.
 Partial failures do not fail the read: when a bulk read of named points fails (one per filter),
 `pointsErrors` gives its names, filter and PI message; when a query fails, its entry has an `error`. The promise only rejects when the
 whole read fails: timeout, or a lost connection to the PI Data Archive (PI errors `-10722`, `-10723`,
-`-10733`, `-10734`). After a lost connection, the next read connects again.
+`-10733`, `-10734`), or a result larger than 256 MB. After a lost connection, the next read connects again.
 
 | PI value                         | JSON value                                                                                   |
 | -------------------------------- | -------------------------------------------------------------------------------------------- |
@@ -138,18 +138,31 @@ const { attributes, unresolved, errors } = await connection.afAttributes([String
 - `afAttributes()` walks a database or an element down (its elements, their attributes and child
   attributes); an element referenced under several parents is walked once, and excluded attributes
   are left out. The attributes whose point is not found are listed in `unresolved`, the paths that
-  could not be walked in `errors`: the others are still returned.
-- Finding all the points of a large PI Data Archive, or walking a large hierarchy (the PI AF Server is
-  asked one element at a time), takes time: prefer filters and narrow paths.
+  could not be walked in `errors`: the others are still returned. The elements are loaded in bulk, level
+  by level (or one at a time with an AF SDK that cannot).
+- `hasChildren` is always `true` for a database or an element: whether an element has attributes is only
+  known by loading them.
+- Finding all the points of a large PI Data Archive, or walking a large hierarchy, takes time: prefer
+  filters and narrow paths.
 
 ## Timeouts
 
 - `connectionTimeout` (ms) of `connect()`, also used to connect the PI AF Server, and `timeout` (ms) of
-  `recordedValues()` and of the browse methods: enforced by the helper. An AF SDK call cannot be
-  cancelled: on expiry the promise rejects right away (`Connection timed out after <n> ms`,
-  `Read timed out after <n> ms`...), and the call completes in the background, its result dropped.
+  `recordedValues()` and of the browse methods: the time of the whole request, enforced by the helper. An
+  AF SDK call cannot be cancelled: on expiry the request stops before its next call, and the promise
+  rejects (`Connection timed out after <n> ms`, `Read timed out after <n> ms`...) within a second, even
+  when the current call goes on: its result is then dropped.
+- `stallTimeout` (ms) of `recordedValues()` and of the browse methods: how long PI may go without giving
+  anything, however long the whole request takes. Each point read, element walked down or point found starts
+  it again. The promise then rejects with `<...> timed out: PI did not give anything for <n> ms`.
 
-Not set (or 0): no timeout.
+Not set (or 0): no timeout. The driver itself waits 5 s more, for a helper that would not answer.
+`disconnect()` gives what the connection is still running 10 s to end.
+
+A call that does not return cannot be interrupted: only the end of the process running it ends it. So
+when one is still running after a timeout, the driver **retires** the helper process: the other
+connections it holds keep working, new connections get a new process, and the old one is stopped with its
+last connection. After a timeout, disconnect the connection and open a new one.
 
 ## Architecture
 
@@ -159,12 +172,17 @@ over one stdio JSON protocol: each connection is tracked by a UUID `id`, and eve
 carries a `requestId` so responses (which can arrive out of order across connections) get matched
 back to the right caller. Commands on the same connection id run in strict arrival order, while
 commands on different connection ids run concurrently. When stdin closes, the process drains all
-in-flight work before exiting.
+in-flight work before exiting, for 30 s at most.
 
 The AF SDK keeps one object per PI Data Archive in a process: connections to the same server share
 it, and it is disconnected when the last of them disconnects. The same goes for the PI AF Server,
 connected by the first AF method called on a connection. **Connect is idempotent**, and each command
 first connects the server again if it was disconnected.
+
+A command that loses the connection to the PI Data Archive leaves it to be disconnected, so that the next
+one connects it again. The other connections may still be reading through it (PI also reports one slow
+call as a network error): it is then only disconnected once they are done, and not at all when one of
+them succeeds meanwhile, or at once when a second command in a row loses it.
 
 The AF SDK is loaded once, on the first `connect()`, and every type and static member the helper uses
 is checked then: a PI AF Client version without one of them is reported by name
@@ -181,15 +199,16 @@ Inside a [`@yao-pkg/pkg`](https://github.com/yao-pkg/pkg) bundle, paths resolved
 `child_process.spawn()` needs a real file. So when `process.pkg` is set, `resolvePiBinaryPath()`
 extracts the embedded helper to `<extract dir>/oibus-pi/<content hash>/OIBusPiWindows.exe` and spawns
 it from there. The extract dir is the folder named by the `OIBUS_PI_EXTRACT_DIR` environment variable,
-or else the temporary folder of the operating system. The folder is named after the helper's content:
+or else the local application data folder of the Windows account running the process (`%LOCALAPPDATA%`),
+which other users cannot write to. The folder is named after the helper's content:
 several applications on the same machine share one extracted copy per helper version, and an already
 extracted copy is reused (Windows forbids replacing an executable while it runs).
 
-An extracted copy is only spawned once its SHA-256 matches the embedded helper. A copy altered in the
-extract dir, which may be writable by other users (the temporary folder is), is replaced; when it
-cannot be replaced because another process runs it, the connection fails instead of running it. Point
-`OIBUS_PI_EXTRACT_DIR` to a folder only the service account can write to (for OIBus, a folder of its
-data folder, for instance) to keep other users from planting a file there at all.
+An extracted copy is only spawned once its SHA-256 matches the embedded helper. An altered copy is
+replaced; when it cannot be replaced because another process runs it, the connection fails instead of
+running it. Any other file found next to the helper is removed first, so that it
+runs from a folder holding nothing else. When `OIBUS_PI_EXTRACT_DIR` is set, point it to a folder only the
+service account can write to (for OIBus, a folder of its data folder, for instance).
 
 The consuming application still needs to tell `pkg` to embed the helper. Add the `runtimes/win-x64`
 folder to its `pkg.assets`:
@@ -204,7 +223,9 @@ folder to its `pkg.assets`:
 
 Newline-delimited JSON on stdin/stdout, requests/responses correlated by `requestId`. `ok` only ever
 appears on `connect`/`disconnect`; the other responses carry no `ok` at all — `error`'s presence is
-the only failure signal. Values are sent as `[timestamp, value, good]` arrays (the TypeScript side
+the only failure signal, and `"abandoned": true` next to it tells that a call to the AF SDK is still
+running (see [Timeouts](#timeouts)). While a command goes on, `"progress": true` is sent at most once per
+second: it is not the response yet. Values are sent as `[timestamp, value, good]` arrays (the TypeScript side
 builds the objects). Timeouts are in milliseconds and optional; `afServerName` too.
 
 ```jsonc
@@ -228,6 +249,8 @@ Responses:
 {"requestId":"6","attributes":[{"kind":"attribute","name":"Flow","path":"\\\\MYAFSERVER\\Plant\\Line 1\\Pump 3|Flow","hasChildren":false,"piPoint":{"name":"FIC101.PV","server":"MYPISERVER"}}],"unresolved":[],"errors":[]}
 {"requestId":"7","ok":true}
 {"requestId":"8","error":"[-10734] PINET: Broken Connection"}
+{"requestId":"9","progress":true}
+{"requestId":"9","error":"Read timed out after 60000 ms","abandoned":true}
 ```
 
 ## Development
@@ -255,9 +278,18 @@ Archive the account running it can read.
 ## Release
 
 Releases are cut by pushing a `v*` tag (e.g. `v0.1.0`) — see `.github/workflows/publish.yml`. That
-workflow, on a Windows runner, builds the helper (`npm run build:runtimes`) and the TypeScript side,
-runs the tests, then publishes through npm Trusted Publishing (OIDC):
-configure it for this package on npmjs.com before the first release.
+workflow has two jobs, so that nothing installed from npm ever runs with the right to publish:
+
+- `build`, on a Windows runner, with read access only:
+  1. `npm run build:runtimes` — the helper.
+  2. `npm run build` (the TypeScript side), then the unit tests.
+  3. `npm pack`: the tarball is handed over to the next job.
+- `publish`, which holds the OIDC token of npm Trusted Publishing: it installs nothing, and only runs
+  `npm publish` on this tarball (scoped public package — `publishConfig.access` in `package.json` is
+  already set to `"public"`). Trusted Publishing is configured for this package and for this workflow
+  file name on npmjs.com.
+
+The actions are pinned to a commit: a tag can be moved.
 
 Bump `version` in `package.json` before tagging. `dist/` and `runtimes/` are
 gitignored (built fresh by CI, never committed).
