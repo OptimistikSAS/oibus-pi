@@ -3,13 +3,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
 
 const BINARY_NAME = 'OIBusPiWindows.exe';
 const BINARY_ENV_OVERRIDE = 'OIBUS_PI_WINDOWS_BINARY';
 const EXTRACT_DIR_ENV = 'OIBUS_PI_EXTRACT_DIR';
 // Kept in the error raised when the helper exits unexpectedly (the .NET runtime reports crashes there)
 const MAX_STDERR_LENGTH = 4096;
+/** Longest line read from the helper, in bytes. It answers with an error rather than sending one that long. */
+const MAX_LINE_LENGTH = 500_000_000;
+/** How long the helper may take to close a connection, in ms: past it, what the connection was running is not waited for */
+const DISCONNECT_TIMEOUT = 10_000;
+/** How long the helper may take to answer once the time given to a command has expired, in ms */
+const ANSWER_MARGIN = 5_000;
+/** Longest delay of a timer, in ms: a longer one would fire at once */
+const MAX_TIMER_DELAY = 2_147_483_647;
 
 /** The PI Data Archive a connection reads from. `version` and `uniqueId` are empty when the server does not report them. */
 export interface PiServerInfo {
@@ -34,11 +41,23 @@ export interface PiConnectOptions {
   afServerName?: string;
 }
 
-export interface PiReadOptions {
+/**
+ * An AF SDK call cannot be cancelled: a command that times out stops before its next call. After a timeout, disconnect
+ * the connection and open a new one, which does not depend on a call that may still be running.
+ */
+export interface PiRequestOptions {
+  /** Time of the whole request, in ms. Not set or 0: no timeout. */
+  timeout?: number;
+  /**
+   * Time PI may go without giving anything, in ms, however long the whole request takes: each point read, element walked
+   * down or point found starts it again. Not set or 0: no timeout.
+   */
+  stallTimeout?: number;
+}
+
+export interface PiReadOptions extends PiRequestOptions {
   /** Number of events per page of the bulk calls to the PI Data Archive. Default: 20 000. */
   pageSize?: number;
-  /** Time to read all the values, in ms. Not set or 0: no timeout. */
-  timeout?: number;
 }
 
 /**
@@ -140,10 +159,7 @@ export interface PiPoint {
   attributes: Record<string, string>;
 }
 
-export interface PiBrowseOptions {
-  /** Time to answer, in ms. Not set or 0: no timeout. */
-  timeout?: number;
-}
+export type PiBrowseOptions = PiRequestOptions;
 
 /** The PI AF Server the AF methods browse */
 export interface AfServerInfo {
@@ -207,6 +223,10 @@ interface PiResponse {
   requestId?: string;
   ok?: boolean;
   error?: string;
+  /** Next to `error`: the call that timed out is still running in the helper */
+  abandoned?: boolean;
+  /** Not an answer yet: the command goes on, and PI answers it */
+  progress?: boolean;
   info?: PiServerInfo;
   points?: Array<RawPointValues | RawPoint>;
   afServer?: AfServerInfo | null;
@@ -232,7 +252,7 @@ const ARCH_FOLDERS: Partial<Record<NodeJS.Architecture, string>> = {
  * When the calling application is itself bundled with `pkg` (or `@yao-pkg/pkg`), `__dirname`-relative paths resolve
  * inside pkg's virtual snapshot filesystem: `fs` reads work there, but `child_process.spawn()` needs a real file. The
  * binary is then extracted first (see `extractFromPkgSnapshotIfNeeded`), into the folder named by OIBUS_PI_EXTRACT_DIR,
- * or else the temporary folder of the operating system.
+ * or else the local application data folder of the Windows account running the process.
  */
 export function resolvePiBinaryPath(): string {
   const override = process.env[BINARY_ENV_OVERRIDE];
@@ -244,7 +264,15 @@ export function resolvePiBinaryPath(): string {
     throw new Error(`Unsupported architecture for the PI Windows helper: ${process.arch}`);
   }
   const bundledPath = path.join(__dirname, '..', 'runtimes', archFolder, BINARY_NAME);
-  return extractFromPkgSnapshotIfNeeded(bundledPath, process.env[EXTRACT_DIR_ENV] || os.tmpdir());
+  return extractFromPkgSnapshotIfNeeded(bundledPath, process.env[EXTRACT_DIR_ENV] || defaultExtractDir());
+}
+
+/**
+ * Where the helper is extracted by default: a folder of the Windows account running the process, that other users cannot
+ * write to.
+ */
+function defaultExtractDir(): string {
+  return process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
 }
 
 function sha256(content: Buffer): string {
@@ -261,6 +289,21 @@ function hasHash(filePath: string, hash: string): boolean {
 }
 
 /**
+ * Removes whatever is next to the extracted helper, except the copy another process may be writing: the helper
+ * runs from a folder holding nothing else. Throws when something cannot be removed.
+ */
+function removeForeignFiles(extractedPath: string): void {
+  const folder = path.dirname(extractedPath);
+  const name = path.basename(extractedPath).toLowerCase();
+  for (const entry of fs.readdirSync(folder)) {
+    const entryName = entry.toLowerCase();
+    if (entryName !== name && !(entryName.startsWith(`${name}.`) && /^\d+\.tmp$/.test(entryName.slice(name.length + 1)))) {
+      fs.rmSync(path.join(folder, entry), { recursive: true, force: true });
+    }
+  }
+}
+
+/**
  * Outside of a pkg bundle, returns the bundled path unchanged. Inside one (`process.pkg` is set), copies the binary
  * out of the snapshot to `<extractDir>/oibus-pi/<content hash>/` and returns that path.
  *
@@ -271,12 +314,13 @@ function hasHash(filePath: string, hash: string): boolean {
  * spawns a partially written file; when another process won the race, its copy is used.
  *
  * An extracted copy is only ever spawned after its SHA-256 was checked against the bundled binary: a copy that was
- * altered in the extraction folder (which may be writable by other users, as the temporary folder is) is replaced, and
- * when it cannot be replaced (another process runs it), an error is thrown instead of running it.
+ * altered in the extraction folder (which may be writable by other users, as a temporary folder can be) is replaced, and
+ * when it cannot be replaced (another process runs it), an error is thrown instead of running it. Any other file found
+ * next to it is removed.
  *
  * Exported for this package's own tests — not part of the public API.
  */
-export function extractFromPkgSnapshotIfNeeded(bundledPath: string, extractDir: string = os.tmpdir()): string {
+export function extractFromPkgSnapshotIfNeeded(bundledPath: string, extractDir: string = defaultExtractDir()): string {
   if (!('pkg' in process)) {
     return bundledPath;
   }
@@ -284,6 +328,7 @@ export function extractFromPkgSnapshotIfNeeded(bundledPath: string, extractDir: 
   const hash = sha256(content);
   const extractedPath = path.join(extractDir, 'oibus-pi', hash.slice(0, 16), path.basename(bundledPath));
   if (hasHash(extractedPath, hash)) {
+    removeForeignFiles(extractedPath);
     return extractedPath;
   }
   fs.mkdirSync(path.dirname(extractedPath), { recursive: true });
@@ -301,10 +346,53 @@ export function extractFromPkgSnapshotIfNeeded(bundledPath: string, extractDir: 
   if (!hasHash(extractedPath, hash)) {
     throw new Error(`The extracted PI helper ${extractedPath} does not match the bundled one (SHA-256 mismatch): it was not run`);
   }
+  removeForeignFiles(extractedPath);
   return extractedPath;
 }
 
+/** Splits the output of the helper into lines. `node:readline` throws, where nothing can catch it, on a line too long for a string. */
+class LineSplitter {
+  private chunks: Array<Buffer> = [];
+  private length = 0;
+
+  /** The lines this chunk completes. Throws when a line is longer than `MAX_LINE_LENGTH`. */
+  push(chunk: Buffer): Array<string> {
+    const lines: Array<string> = [];
+    let start = 0;
+    for (let end = chunk.indexOf(0x0a); end !== -1; end = chunk.indexOf(0x0a, start)) {
+      this.append(chunk.subarray(start, end));
+      lines.push(Buffer.concat(this.chunks, this.length).toString('utf8'));
+      this.chunks = [];
+      this.length = 0;
+      start = end + 1;
+    }
+    this.append(chunk.subarray(start));
+    return lines;
+  }
+
+  private append(chunk: Buffer): void {
+    this.length += chunk.length;
+    if (this.length > MAX_LINE_LENGTH) {
+      throw new Error(`line longer than ${MAX_LINE_LENGTH} bytes`);
+    }
+    this.chunks.push(chunk);
+  }
+}
+
+/** How long the helper may take to answer a command before its connection is given up, and the error it then fails with */
+export interface AnswerLimit {
+  delay: number;
+  message: string;
+  /** Also counts the time the command waits for the previous ones of its connection, instead of starting once they are done */
+  immediate?: boolean;
+  /** Starts again each time the helper tells that the command goes on */
+  restarts?: boolean;
+}
+
 interface PendingRequest {
+  id: string;
+  limit?: AnswerLimit;
+  timer?: NodeJS.Timeout;
   resolve: (response: PiResponse) => void;
   reject: (error: Error) => void;
 }
@@ -313,10 +401,15 @@ interface PendingRequest {
  * Manages exactly one OIBusPiWindows child process and multiplexes any number of concurrent logical connections over
  * it via a per-connection `id` and a per-request `requestId` for response correlation — responses can arrive out of
  * order across connections. `spawnFn` is injectable so tests can supply a fake child process.
+ *
+ * A call that does not return cannot be interrupted: it ends with the process running it. Its connection is then given
+ * up, and the bridge retired: new connections use another process, and this one is stopped once its other connections,
+ * which still work, are closed (see `acquireBridge()` and `releaseBridge()`).
  */
 export class PiBridge {
   private child: ChildProcessWithoutNullStreams | null = null;
   private readonly pending = new Map<string, PendingRequest>();
+  private readonly abandonedIds = new Set<string>();
   private nextRequestId = 1;
   private startupError: Error | null = null;
   private stderr = '';
@@ -326,11 +419,21 @@ export class PiBridge {
     private readonly spawnFn: typeof spawn = spawn
   ) {}
 
+  /** Number of connections using this bridge */
+  references = 0;
+  /** Whether a call that nothing can end is still running in the process: no new connection may use it */
+  retired = false;
+
   get isRunning(): boolean {
     return this.child !== null;
   }
 
-  send(command: Record<string, unknown>): Promise<PiResponse> {
+  /** Sends a command of the connection `command.id`. Past its limit, if any, the connection is given up (see `abandon()`). */
+  send(command: Record<string, unknown>, limit?: AnswerLimit): Promise<PiResponse> {
+    const id = String(command.id);
+    if (this.abandonedIds.has(id)) {
+      return Promise.reject(new Error('Not connected'));
+    }
     this.ensureStarted();
     if (this.startupError) {
       return Promise.reject(this.startupError);
@@ -338,8 +441,15 @@ export class PiBridge {
     const child = this.child!;
     const requestId = String(this.nextRequestId++);
     return new Promise<PiResponse>((resolve, reject) => {
-      this.pending.set(requestId, { resolve, reject });
-      child.stdin.write(`${JSON.stringify({ ...command, requestId })}\n`);
+      const line = JSON.stringify({ ...command, requestId });
+      const request: PendingRequest = { id, limit, resolve, reject };
+      this.pending.set(requestId, request);
+      if (limit?.immediate) {
+        this.startTimer(request);
+      } else {
+        this.startNextTimer(id);
+      }
+      child.stdin.write(`${line}\n`);
     });
   }
 
@@ -351,6 +461,38 @@ export class PiBridge {
     this.failAll(new Error('PI helper process was stopped'));
   }
 
+  /** The helper runs the commands of a connection one after the other: the time of a command starts once it is the first one left */
+  private startNextTimer(id: string): void {
+    for (const request of this.pending.values()) {
+      if (request.id === id) {
+        this.startTimer(request);
+        return;
+      }
+    }
+  }
+
+  private startTimer(request: PendingRequest): void {
+    const { id, limit } = request;
+    if (limit && !request.timer) {
+      request.timer = setTimeout(() => this.abandon(id, new Error(limit.message)), Math.min(limit.delay, MAX_TIMER_DELAY));
+    }
+  }
+
+  /** Gives up a connection whose command does not return: fails its pending requests, and retires the bridge */
+  private abandon(id: string, error: Error): void {
+    this.retired = true;
+    this.abandonedIds.add(id);
+    // Closes the connection should the command end after all. Sent without `requestId`: nothing waits for the answer.
+    this.child?.stdin.write(`${JSON.stringify({ command: 'disconnect', id })}\n`);
+    for (const [requestId, request] of this.pending) {
+      if (request.id === id) {
+        this.pending.delete(requestId);
+        clearTimeout(request.timer);
+        request.reject(error);
+      }
+    }
+  }
+
   private ensureStarted(): void {
     if (this.child) {
       return;
@@ -360,7 +502,30 @@ export class PiBridge {
     const child = this.spawnFn(this.binaryPath, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.child = child;
 
-    createInterface({ input: child.stdout }).on('line', line => this.handleLine(line));
+    const splitter = new LineSplitter();
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (this.child !== child) {
+        return;
+      }
+      let lines: Array<string>;
+      try {
+        lines = splitter.push(chunk);
+      } catch (error) {
+        // Nothing tells the end of this answer from the next one: the process is replaced
+        this.child = null;
+        child.kill();
+        this.failAll(new Error(`PI helper sent an answer that cannot be read: ${(error as Error).message}`));
+        return;
+      }
+      for (const line of lines) {
+        this.handleLine(line);
+      }
+    });
+    // Without a listener, an error of these streams (writing to a helper that just exited, for instance) would crash the
+    // whole application. The helper can't be used any more: its exit, handled below, fails the pending requests.
+    for (const stream of [child.stdin, child.stdout, child.stderr]) {
+      stream.on('error', () => child.kill());
+    }
     // Always consumed, so that the helper never blocks on a full stderr pipe
     child.stderr.on('data', (chunk: Buffer) => {
       this.stderr = (this.stderr + chunk.toString()).slice(-MAX_STDERR_LENGTH);
@@ -395,11 +560,25 @@ export class PiBridge {
     if (!requestId) {
       return;
     }
+    if (response.abandoned) {
+      this.retired = true;
+    }
     const pending = this.pending.get(requestId);
     if (!pending) {
       return;
     }
+    if (response.progress) {
+      // The command goes on: when its limit is the time without a sign of PI, it starts again
+      if (pending.limit?.restarts) {
+        clearTimeout(pending.timer);
+        pending.timer = undefined;
+        this.startTimer(pending);
+      }
+      return;
+    }
     this.pending.delete(requestId);
+    clearTimeout(pending.timer);
+    this.startNextTimer(pending.id);
     pending.resolve(response);
   }
 
@@ -407,27 +586,30 @@ export class PiBridge {
     const pending = Array.from(this.pending.values());
     this.pending.clear();
     for (const request of pending) {
+      clearTimeout(request.timer);
       request.reject(error);
     }
   }
 }
 
 let sharedBridge: PiBridge | null = null;
-let refCount = 0;
 let bridgeFactory: () => PiBridge = () => new PiBridge();
 
 function acquireBridge(): PiBridge {
-  if (!sharedBridge) {
+  if (!sharedBridge || sharedBridge.retired) {
     sharedBridge = bridgeFactory();
   }
-  refCount++;
+  sharedBridge.references++;
   return sharedBridge;
 }
 
-function releaseBridge(): void {
-  refCount = Math.max(0, refCount - 1);
-  if (refCount === 0 && sharedBridge) {
-    sharedBridge.stop();
+function releaseBridge(bridge: PiBridge): void {
+  bridge.references--;
+  if (bridge.references > 0) {
+    return;
+  }
+  bridge.stop();
+  if (sharedBridge === bridge) {
     sharedBridge = null;
   }
 }
@@ -441,7 +623,6 @@ export function __resetSharedBridgeForTesting(factory?: () => PiBridge): void {
     sharedBridge.stop();
   }
   sharedBridge = null;
-  refCount = 0;
   bridgeFactory = factory ?? (() => new PiBridge());
 }
 
@@ -492,6 +673,21 @@ export function toHelperRequest(request: PiReadRequest): { points: Array<PiFilte
   };
 }
 
+/** How long the helper may take to answer. No limit without timeout. */
+function answerLimit(options: PiRequestOptions, what: string): AnswerLimit | undefined {
+  const { timeout, stallTimeout } = options;
+  if (stallTimeout && stallTimeout > 0) {
+    return {
+      delay: stallTimeout + ANSWER_MARGIN,
+      message: `${what} timed out: PI did not give anything for ${stallTimeout} ms`,
+      restarts: true
+    };
+  }
+  return timeout && timeout > 0
+    ? { delay: timeout + ANSWER_MARGIN, message: `${what} timed out after ${timeout} ms: the AF SDK does not respond` }
+    : undefined;
+}
+
 /**
  * One logical connection to a PI Data Archive, through the AF SDK of the PI AF Client installed on this machine (this
  * package contains no AVEVA file). Any number of `PiConnection`s share a single OIBusPiWindows child
@@ -517,19 +713,22 @@ export class PiConnection {
     const bridge = acquireBridge();
     const id = crypto.randomUUID();
     try {
-      const response = await bridge.send({
-        command: 'connect',
-        id,
-        serverName: options.serverName || undefined,
-        connectionTimeout: options.connectionTimeout,
-        afServerName: options.afServerName || undefined
-      });
+      const response = await bridge.send(
+        {
+          command: 'connect',
+          id,
+          serverName: options.serverName || undefined,
+          connectionTimeout: options.connectionTimeout,
+          afServerName: options.afServerName || undefined
+        },
+        answerLimit({ timeout: options.connectionTimeout }, 'Connection')
+      );
       if (!response.ok) {
         throw new Error(response.error ?? 'Unknown error while connecting');
       }
       return new PiConnection(id, bridge, response.info!);
     } catch (error) {
-      releaseBridge();
+      releaseBridge(bridge);
       throw error;
     }
   }
@@ -541,17 +740,21 @@ export class PiConnection {
    *
    * A point name not found, or a query or bulk read that fails, is reported in the result while the rest is still
    * read. The promise only rejects when the whole read failed (timeout, lost connection to the PI Data Archive...), with
-   * the PI error message; logging it is left to the caller. After a lost connection, the next read connects again.
+   * the PI error message; logging it is left to the caller. After a lost connection, the next read connects again. A
+   * result larger than 256 MB is refused.
    */
   async recordedValues(startTime: string, endTime: string, request: PiReadRequest, options: PiReadOptions = {}): Promise<PiReadResult> {
-    const response = await this.request({
-      command: 'read',
-      startTime,
-      endTime,
-      ...toHelperRequest(request),
-      pageSize: options.pageSize,
-      timeout: options.timeout
-    });
+    const response = await this.request(
+      {
+        command: 'read',
+        startTime,
+        endTime,
+        ...toHelperRequest(request),
+        pageSize: options.pageSize,
+        timeout: options.timeout
+      },
+      answerLimit(options, 'Read')
+    );
     return toReadResult(response);
   }
 
@@ -561,14 +764,17 @@ export class PiConnection {
    * Archive takes time: prefer filters, and only the attributes needed.
    */
   async findPoints(request: PiFindPointsRequest, options: PiBrowseOptions = {}): Promise<Array<PiPoint>> {
-    const response = await this.request({
-      command: 'findPoints',
-      ...(request.names
-        ? { names: request.names }
-        : { nameFilter: request.nameFilter || undefined, sourceFilter: request.sourceFilter || undefined }),
-      attributes: request.attributes ?? [],
-      timeout: options.timeout
-    });
+    const response = await this.request(
+      {
+        command: 'findPoints',
+        ...(request.names
+          ? { names: request.names }
+          : { nameFilter: request.nameFilter || undefined, sourceFilter: request.sourceFilter || undefined }),
+        attributes: request.attributes ?? [],
+        timeout: options.timeout
+      },
+      answerLimit(options, 'Point search')
+    );
     return ((response.points ?? []) as Array<RawPoint>).map(point => ({ name: point.name, attributes: point.attributes ?? {} }));
   }
 
@@ -587,7 +793,10 @@ export class PiConnection {
    * attribute. The attributes with a PI Point data reference come with their `piPoint`, resolved in bulk.
    */
   async afChildren(path: string | null, options: PiBrowseOptions = {}): Promise<Array<AfNode>> {
-    const response = await this.request({ command: 'afChildren', path: path || undefined, timeout: options.timeout });
+    const response = await this.request(
+      { command: 'afChildren', path: path || undefined, timeout: options.timeout },
+      answerLimit(options, 'AF browse')
+    );
     return response.nodes ?? [];
   }
 
@@ -596,37 +805,41 @@ export class PiConnection {
    * empty path: all the databases of the PI AF Server). A database or an element is walked down (its elements, their
    * attributes and child attributes); an attribute gives itself and its child attributes. Excluded attributes are left
    * out. A path that cannot be walked and an attribute whose point is not found are reported in the result, and the
-   * others are still returned. Walking a large hierarchy takes time: the PI AF Server is asked one element at a time.
+   * others are still returned. Walking a large hierarchy takes time, even though its elements are loaded in bulk.
    */
   async afAttributes(paths: Array<string>, options: PiBrowseOptions = {}): Promise<AfAttributesResult> {
-    const response = await this.request({ command: 'afAttributes', paths, timeout: options.timeout });
+    const response = await this.request({ command: 'afAttributes', paths, timeout: options.timeout }, answerLimit(options, 'AF search'));
     return { attributes: response.attributes ?? [], unresolved: response.unresolved ?? [], errors: response.errors ?? [] };
   }
 
   /** Sends a command of this connection, and rejects with the helper's error when it reports one */
-  private async request(command: Record<string, unknown>): Promise<PiResponse> {
+  private async request(command: Record<string, unknown>, limit?: AnswerLimit): Promise<PiResponse> {
     if (this.closed) {
       throw new Error('Connection is closed');
     }
-    const response = await this.bridge.send({ ...command, id: this.id });
+    const response = await this.bridge.send({ ...command, id: this.id }, limit);
     if (response.error) {
       throw new Error(response.error);
     }
     return response;
   }
 
+  /** Closes the connection. What it is still running gets 10 s to end, then is given up: its promise rejects. */
   async disconnect(): Promise<void> {
     if (this.closed) {
       return;
     }
     this.closed = true;
     try {
-      await this.bridge.send({ command: 'disconnect', id: this.id });
+      await this.bridge.send(
+        { command: 'disconnect', id: this.id },
+        { delay: DISCONNECT_TIMEOUT, message: 'Connection closed before PI answered', immediate: true }
+      );
     } catch {
       // Best-effort: the helper may already be gone (crash, prior stop). Either way this connection's slot on the
       // shared bridge is released below.
     } finally {
-      releaseBridge();
+      releaseBridge(this.bridge);
     }
   }
 }

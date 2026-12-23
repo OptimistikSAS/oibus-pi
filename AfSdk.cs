@@ -35,6 +35,9 @@ namespace OIBusPiWindows
         private readonly ConstructorInfo pagingConstructor;
         private readonly object eventCountPage;
         private readonly object insideBoundary;
+        private readonly Type elementType;
+        private readonly MethodInfo loadElements;
+        private readonly MethodInfo loadElementReferences;
 
         public string Location { get; }
 
@@ -77,6 +80,16 @@ namespace OIBusPiWindows
             pagingConstructor = GetConstructor(pagingType, pageTypeType, typeof(int));
             eventCountPage = GetEnumValue(pageTypeType, "EventCount");
             insideBoundary = GetEnumValue(boundaryType, "Inside");
+
+            // AFElement.LoadElements(IList<AFElement>), AFElement.LoadElementReferences(IList<AFElement>): only make the walk
+            // of a hierarchy faster, a version without them is still supported
+            elementType = assembly.GetType("OSIsoft.AF.Asset.AFElement", false);
+            if (elementType != null)
+            {
+                var elementListType = new[] { typeof(IList<>).MakeGenericType(elementType) };
+                loadElements = elementType.GetMethod("LoadElements", BindingFlags.Public | BindingFlags.Static, null, elementListType, null);
+                loadElementReferences = elementType.GetMethod("LoadElementReferences", BindingFlags.Public | BindingFlags.Static, null, elementListType, null);
+            }
         }
 
         public static AfSdk Load()
@@ -129,17 +142,35 @@ namespace OIBusPiWindows
 
         /// <summary>
         /// The points whose name matches a name filter and whose point source matches a source filter (both with the `*` and
-        /// `?` wildcards), with the point attributes named (loaded by the same call).
+        /// `?` wildcards), with the point attributes named (loaded by the same call). Listing the points of a large server
+        /// takes time: <c>onPoint</c> is called for each of them as it is received.
         /// </summary>
-        public IList<object> FindPointsByFilter(object server, string nameFilter, string sourceFilter, IList<string> attributeNames)
+        public IList<object> FindPointsByFilter(object server, string nameFilter, string sourceFilter, IList<string> attributeNames, Action onPoint)
         {
-            return ToList(Invoke(findPointsByFilter, server, nameFilter, sourceFilter, attributeNames));
+            var points = new List<object>();
+            foreach (var point in (IEnumerable)Invoke(findPointsByFilter, server, nameFilter, sourceFilter, attributeNames) ?? new object[0])
+            {
+                onPoint();
+                points.Add(point);
+            }
+            return points;
         }
 
         /// <summary>The AF object (database, element, attribute...) of a full AF path, such as <c>\\AFSERVER\Database\Site|Flow</c>; null when not found</summary>
         public object FindObject(string path)
         {
             return Invoke(findObject, path);
+        }
+
+        /// <summary>Whether elements can be loaded in bulk: otherwise, each one is loaded when its attributes or its children are read</summary>
+        public bool CanLoadElements => loadElements != null && loadElementReferences != null;
+
+        /// <summary>Loads elements in bulk, with their attributes and the references to their child elements</summary>
+        public void LoadElements(IList<object> elements)
+        {
+            var elementList = CastTo(elementType, elements);
+            Invoke(loadElements, elementList);
+            Invoke(loadElementReferences, elementList);
         }
 
         /// <summary>
@@ -182,20 +213,20 @@ namespace OIBusPiWindows
         /// <summary>
         /// The recorded values of the points between two instants, both included, read in bulk and paged by event count.
         /// With a filter expression (performance equation syntax), the PI Data Archive only returns the values passing it.
-        /// Returns one entry per point, with its name and its values (<c>AFValues</c>).
+        /// Gives the name and the values (<c>AFValues</c>) of each point as soon as they are received.
         /// </summary>
-        public IList<KeyValuePair<string, IEnumerable>> RecordedValues(
+        public void RecordedValues(
             IList<object> points,
             DateTime startTime,
             DateTime endTime,
             int pageSize,
-            string filterExpression = null
+            string filterExpression,
+            Action<string, IEnumerable> onPoint
         )
         {
-            var result = new List<KeyValuePair<string, IEnumerable>>();
             if (points.Count == 0)
             {
-                return result;
+                return;
             }
             dynamic pointList = Construct(pointListConstructor, CastToPointEnumerable(points));
             dynamic timeRange = Construct(timeRangeConstructor, Construct(timeConstructor, startTime), Construct(timeConstructor, endTime));
@@ -207,7 +238,7 @@ namespace OIBusPiWindows
                 foreach (dynamic values in (IEnumerable)pointList.RecordedValues(timeRange, (dynamic)insideBoundary, filterExpression, false, paging))
                 {
                     string name = values.PIPoint.Name;
-                    result.Add(new KeyValuePair<string, IEnumerable>(name, (IEnumerable)values));
+                    onPoint(name, (IEnumerable)values);
                 }
             }
             catch (OperationCanceledException ex)
@@ -220,7 +251,6 @@ namespace OIBusPiWindows
                 }
                 throw new AfSdkException(ex.Message, ex);
             }
-            return result;
         }
 
         private object CastToPointEnumerable(IList<object> points)

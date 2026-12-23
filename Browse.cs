@@ -9,14 +9,15 @@ namespace OIBusPiWindows
     /// <summary>A logical connection: its PI Data Archive, and its PI AF Server once an AF command used it</summary>
     internal sealed class Connection
     {
-        public Connection(object server, string afServerName, int connectionTimeout)
+        public Connection(SharedServer shared, string afServerName, int connectionTimeout)
         {
-            Server = server;
+            Shared = shared;
             AfServerName = afServerName;
             ConnectionTimeout = connectionTimeout;
         }
 
-        public object Server { get; }
+        /// <summary>The PI Data Archive, shared with the other connections to it</summary>
+        public SharedServer Shared { get; }
 
         /// <summary>The PI AF Server named at connect, or null for the default one of the known servers table</summary>
         public string AfServerName { get; }
@@ -39,6 +40,12 @@ namespace OIBusPiWindows
     {
         private const string PiPointDataReference = "PI Point";
 
+        // Number of elements loaded by one call to the PI AF Server
+        private const int ElementBatchSize = 1_000;
+
+        // Number of attributes whose PI point is resolved by one call
+        private const int AttributeBatchSize = 1_000;
+
         private static readonly string[] AfObjectKinds = { "database", "element", "attribute" };
 
         /// <summary>
@@ -46,7 +53,7 @@ namespace OIBusPiWindows
         /// `sourceFilter`, with the `*` and `?` wildcards, all points by default), each with the point attributes named in
         /// `attributes` (such as descriptor, engunits, pointtype, pointsource), as text.
         /// </summary>
-        private static Dictionary<string, object> HandleFindPoints(string id, Dictionary<string, object> request)
+        private static Dictionary<string, object> HandleFindPoints(string id, Dictionary<string, object> request, Operation operation)
         {
             if (!Connections.TryGetValue(id, out Connection connection))
             {
@@ -58,37 +65,37 @@ namespace OIBusPiWindows
             var attributes = GetStrings(request, "attributes") ?? new List<string>();
             var timeout = GetMilliseconds(request, "timeout");
 
-            try
-            {
-                return WithTimeout(
+            var server = connection.Shared.Server;
+            return UseServer(
+                connection.Shared,
+                () => WithTimeout(
                     () =>
                     {
                         var sdk = Sdk.Value;
-                        EnsureConnected(connection.Server);
+                        EnsureConnected(server);
+                        operation.Step();
                         var attributeNames = attributes.Count > 0 ? attributes : null;
                         var points = names != null
-                            ? sdk.FindPointsByName(connection.Server, names, attributeNames)
+                            ? sdk.FindPointsByName(server, names, attributeNames)
                             : sdk.FindPointsByFilter(
-                                connection.Server,
+                                server,
                                 string.IsNullOrEmpty(nameFilter) ? "*" : nameFilter,
                                 string.IsNullOrEmpty(sourceFilter) ? "*" : sourceFilter,
-                                attributeNames
+                                attributeNames,
+                                operation.Step
                             );
-                        return new Dictionary<string, object> { ["points"] = points.Select(point => PointNode(point, attributes)).ToList() };
+                        return new Dictionary<string, object> { ["points"] = points.Select(point => PointNode(point, attributes, operation)).ToList() };
                     },
                     timeout,
-                    $"Point search timed out after {timeout} ms"
-                );
-            }
-            catch (Exception ex) when (IsConnectionError(ex))
-            {
-                DisconnectServer(connection.Server);
-                throw;
-            }
+                    $"Point search timed out after {timeout} ms",
+                    operation
+                )
+            );
         }
 
-        private static Dictionary<string, object> PointNode(object pointObject, IList<string> attributes)
+        private static Dictionary<string, object> PointNode(object pointObject, IList<string> attributes, Operation operation)
         {
+            operation.Step();
             dynamic point = pointObject;
             var node = new Dictionary<string, object> { ["name"] = (string)point.Name };
             if (attributes.Count > 0)
@@ -123,7 +130,7 @@ namespace OIBusPiWindows
         /// the root elements of a database, the child elements then the attributes of an element, the child attributes of an
         /// attribute.
         /// </summary>
-        private static Dictionary<string, object> HandleAfChildren(string id, Dictionary<string, object> request)
+        private static Dictionary<string, object> HandleAfChildren(string id, Dictionary<string, object> request, Operation operation)
         {
             if (!Connections.TryGetValue(id, out Connection connection))
             {
@@ -132,15 +139,17 @@ namespace OIBusPiWindows
             var path = GetString(request, "path");
             var timeout = GetMilliseconds(request, "timeout");
             return WithTimeout(
-                () => new Dictionary<string, object> { ["nodes"] = AfChildren(connection, path) },
+                () => new Dictionary<string, object> { ["nodes"] = AfChildren(connection, path, operation) },
                 timeout,
-                $"AF browse timed out after {timeout} ms"
+                $"AF browse timed out after {timeout} ms",
+                operation
             );
         }
 
-        private static List<object> AfChildren(Connection connection, string path)
+        private static List<object> AfChildren(Connection connection, string path, Operation operation)
         {
             dynamic system = ConnectedSystem(connection);
+            operation.Step();
             var nodes = new List<object>();
             if (string.IsNullOrEmpty(path))
             {
@@ -157,6 +166,7 @@ namespace OIBusPiWindows
             {
                 foreach (object element in (IEnumerable)((dynamic)target).Elements)
                 {
+                    operation.Step();
                     nodes.Add(ElementNode(element));
                 }
             }
@@ -164,7 +174,7 @@ namespace OIBusPiWindows
             {
                 attributes.AddRange(((IEnumerable)((dynamic)target).Attributes).Cast<object>());
             }
-            nodes.AddRange(AttributeNodes(attributes));
+            nodes.AddRange(AttributeNodes(attributes, operation));
             return nodes;
         }
 
@@ -173,12 +183,12 @@ namespace OIBusPiWindows
         /// the PI AF Server when the path is empty): a database or an element is walked down, its elements and their
         /// attributes, child attributes included; an attribute gives itself and its child attributes. Each attribute comes
         /// with its PI point, resolved in bulk. An element met twice (an element can be referenced under several parents) is
-        /// walked once; excluded attributes are left out.
+        /// walked once; excluded attributes are left out. The elements are loaded in bulk, level by level (see LoadHierarchy).
         ///
         /// The attributes whose PI point is not found are listed by path in `unresolved`, and the paths that could not be
         /// walked in `errors`: the others are still returned.
         /// </summary>
-        private static Dictionary<string, object> HandleAfAttributes(string id, Dictionary<string, object> request)
+        private static Dictionary<string, object> HandleAfAttributes(string id, Dictionary<string, object> request, Operation operation)
         {
             if (!Connections.TryGetValue(id, out Connection connection))
             {
@@ -186,17 +196,36 @@ namespace OIBusPiWindows
             }
             var paths = GetStrings(request, "paths") ?? new List<string>();
             var timeout = GetMilliseconds(request, "timeout");
-            return WithTimeout(() => AfAttributes(connection, paths), timeout, $"AF search timed out after {timeout} ms");
+            return WithTimeout(() => AfAttributes(connection, paths, operation), timeout, $"AF search timed out after {timeout} ms", operation);
         }
 
-        private static Dictionary<string, object> AfAttributes(Connection connection, IList<string> paths)
+        /// <summary>What a walk down the hierarchy collects</summary>
+        private sealed class Walk
         {
-            dynamic system = ConnectedSystem(connection);
-            var attributes = new List<object>();
+            public Walk(Operation operation)
+            {
+                Operation = operation;
+            }
+
+            public Operation Operation { get; }
+
+            public List<object> Attributes { get; } = new List<object>();
+
             // By path: AF objects are equal when their IDs are, and the attributes built from an attribute template may share
             // its ID from one element to the next
-            var seenAttributes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var visitedElements = new HashSet<Guid>();
+            public HashSet<string> SeenAttributes { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            public HashSet<Guid> VisitedElements { get; } = new HashSet<Guid>();
+
+            /// <summary>The elements loaded in bulk by id, kept for as long as the walk needs them</summary>
+            public Dictionary<Guid, object> LoadedElements { get; } = new Dictionary<Guid, object>();
+        }
+
+        private static Dictionary<string, object> AfAttributes(Connection connection, IList<string> paths, Operation operation)
+        {
+            dynamic system = ConnectedSystem(connection);
+            operation.Step();
+            var walk = new Walk(operation);
             var errors = new List<object>();
             foreach (var path in paths)
             {
@@ -206,25 +235,26 @@ namespace OIBusPiWindows
                     {
                         foreach (object database in (IEnumerable)system.Databases)
                         {
-                            CollectChildren(database, "database", attributes, seenAttributes, visitedElements);
+                            CollectChildren(database, "database", walk);
                         }
                         continue;
                     }
                     var target = FindAfObject(path, out string kind);
-                    CollectChildren(target, kind, attributes, seenAttributes, visitedElements);
+                    CollectChildren(target, kind, walk);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!(ex is CommandFailedException))
                 {
                     errors.Add(new Dictionary<string, object> { ["path"] = path, ["error"] = Message(ex) });
                 }
             }
 
-            var pointAttributes = attributes.Where(IsPiPointAttribute).ToList();
-            var points = ResolvePoints(pointAttributes);
+            var pointAttributes = walk.Attributes.Where(IsPiPointAttribute).ToList();
+            var points = ResolvePoints(pointAttributes, operation);
             var found = new List<object>();
             var unresolved = new List<object>();
             foreach (var attribute in pointAttributes)
             {
+                operation.Step();
                 if (points.TryGetValue(PathOf(attribute), out var point))
                 {
                     found.Add(AttributeNode(attribute, point));
@@ -237,81 +267,138 @@ namespace OIBusPiWindows
             return new Dictionary<string, object> { ["attributes"] = found, ["unresolved"] = unresolved, ["errors"] = errors };
         }
 
-        private static void CollectChildren(object target, string kind, List<object> attributes, HashSet<string> seenAttributes, HashSet<Guid> visitedElements)
+        private static void CollectChildren(object target, string kind, Walk walk)
         {
             switch (kind)
             {
                 case "database":
-                    foreach (object element in (IEnumerable)((dynamic)target).Elements)
+                    var elements = ((IEnumerable)((dynamic)target).Elements).Cast<object>().ToList();
+                    LoadHierarchy(elements, walk);
+                    foreach (var element in elements)
                     {
-                        CollectElement(element, attributes, seenAttributes, visitedElements);
+                        CollectElement(element, walk);
                     }
                     break;
                 case "element":
-                    CollectElement(target, attributes, seenAttributes, visitedElements);
+                    LoadHierarchy(new List<object> { target }, walk);
+                    CollectElement(target, walk);
                     break;
                 default:
-                    CollectAttribute(target, attributes, seenAttributes);
+                    CollectAttribute(target, walk);
                     break;
             }
         }
 
-        private static void CollectElement(object elementObject, List<object> attributes, HashSet<string> seenAttributes, HashSet<Guid> visitedElements)
+        /// <summary>
+        /// Loads elements and everything below them, level by level and in bulk: walking them down otherwise asks the PI AF
+        /// Server for one element at a time, twice (its attributes, then its child elements). Only an optimization: when it is
+        /// not possible or fails, the walk loads what is missing, and reports the errors that matter.
+        /// </summary>
+        private static void LoadHierarchy(List<object> elements, Walk walk)
         {
-            dynamic element = elementObject;
-            if (!visitedElements.Add((Guid)element.ID))
+            var sdk = Sdk.Value;
+            if (!sdk.CanLoadElements)
             {
                 return;
             }
+            try
+            {
+                var level = elements;
+                while (level.Count > 0)
+                {
+                    var toLoad = new List<object>();
+                    foreach (var element in level)
+                    {
+                        var id = (Guid)((dynamic)element).ID;
+                        if (!walk.VisitedElements.Contains(id) && !walk.LoadedElements.ContainsKey(id))
+                        {
+                            walk.LoadedElements[id] = element;
+                            toLoad.Add(element);
+                        }
+                    }
+                    level = new List<object>();
+                    for (var index = 0; index < toLoad.Count; index += ElementBatchSize)
+                    {
+                        var batch = toLoad.GetRange(index, Math.Min(ElementBatchSize, toLoad.Count - index));
+                        sdk.LoadElements(batch);
+                        walk.Operation.Step();
+                        foreach (var element in batch)
+                        {
+                            level.AddRange(((IEnumerable)((dynamic)element).Elements).Cast<object>());
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) when (!(ex is CommandFailedException))
+            {
+                // Best effort, see above
+            }
+        }
+
+        private static void CollectElement(object elementObject, Walk walk)
+        {
+            dynamic element = elementObject;
+            if (!walk.VisitedElements.Add((Guid)element.ID))
+            {
+                return;
+            }
+            walk.Operation.Step();
             foreach (object attribute in (IEnumerable)element.Attributes)
             {
-                CollectAttribute(attribute, attributes, seenAttributes);
+                CollectAttribute(attribute, walk);
             }
             foreach (object child in (IEnumerable)element.Elements)
             {
-                CollectElement(child, attributes, seenAttributes, visitedElements);
+                CollectElement(child, walk);
             }
         }
 
-        private static void CollectAttribute(object attributeObject, List<object> attributes, HashSet<string> seenAttributes)
+        private static void CollectAttribute(object attributeObject, Walk walk)
         {
             dynamic attribute = attributeObject;
-            if (!seenAttributes.Add(PathOf(attributeObject)))
+            if (!walk.SeenAttributes.Add(PathOf(attributeObject)))
             {
                 return;
             }
-            attributes.Add(attributeObject);
+            walk.Attributes.Add(attributeObject);
             if (TryGet(() => (bool)attribute.HasChildren))
             {
                 foreach (object child in (IEnumerable)attribute.Attributes)
                 {
-                    CollectAttribute(child, attributes, seenAttributes);
+                    CollectAttribute(child, walk);
                 }
             }
         }
 
         /// <summary>The nodes of attributes, with the PI point of the ones with a PI Point data reference</summary>
-        private static List<object> AttributeNodes(IList<object> attributes)
+        private static List<object> AttributeNodes(IList<object> attributes, Operation operation)
         {
-            var points = ResolvePoints(attributes.Where(IsPiPointAttribute).ToList());
+            var points = ResolvePoints(attributes.Where(IsPiPointAttribute).ToList(), operation);
             return attributes.Select(attribute => (object)AttributeNode(attribute, points.TryGetValue(PathOf(attribute), out var point) ? point : null)).ToList();
         }
 
         /// <summary>
-        /// The PI points of attributes with a PI Point data reference, by full AF path of the attribute, in one bulk call. The
-        /// attributes the bulk call did not resolve (all of them when it fails, so that one attribute cannot hide the points
-        /// of the others) are resolved one by one. An attribute whose point is not found is left out.
+        /// The PI points of attributes with a PI Point data reference, by full AF path of the attribute, in bulk and by batches.
+        /// The attributes a bulk call did not resolve (its whole batch when it fails, so that one attribute cannot hide the
+        /// points of the others) are resolved one by one. An attribute whose point is not found is left out.
         /// </summary>
-        private static IDictionary<string, object> ResolvePoints(IList<object> attributes)
+        private static IDictionary<string, object> ResolvePoints(IList<object> attributes, Operation operation)
         {
-            IDictionary<string, object> points;
-            try
+            var points = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            for (var index = 0; index < attributes.Count; index += AttributeBatchSize)
             {
-                points = Sdk.Value.ResolvePoints(attributes);
-            }
-            catch (Exception)
-            {
-                points = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    foreach (var resolved in Sdk.Value.ResolvePoints(attributes.Skip(index).Take(AttributeBatchSize).ToList()))
+                    {
+                        points[resolved.Key] = resolved.Value;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Resolved one by one below
+                }
+                operation.Step();
             }
             foreach (var attribute in attributes)
             {
@@ -320,6 +407,7 @@ namespace OIBusPiWindows
                 {
                     continue;
                 }
+                operation.Step();
                 var point = TryGet(() => (object)((dynamic)attribute).PIPoint);
                 if (point != null)
                 {
@@ -357,21 +445,12 @@ namespace OIBusPiWindows
         }
 
         /// <summary>
-        /// An element. It has children when it has child elements (HasChildren) or else attributes, which are then loaded to
-        /// be counted; when that fails, it is said to have some, and expanding it tells.
+        /// An element. It is always said to have children: whether it has attributes is not known without loading them, with
+        /// one more call to the PI AF Server for each element. Expanding it tells.
         /// </summary>
         private static Dictionary<string, object> ElementNode(object elementObject)
         {
             dynamic element = elementObject;
-            bool hasChildren;
-            try
-            {
-                hasChildren = (bool)element.HasChildren || (int)element.Attributes.Count > 0;
-            }
-            catch (Exception)
-            {
-                hasChildren = true;
-            }
             return Compact(
                 new Dictionary<string, object>
                 {
@@ -380,7 +459,7 @@ namespace OIBusPiWindows
                     ["path"] = (string)element.GetPath(),
                     ["description"] = TryGet(() => (string)element.Description),
                     ["template"] = TryGet(() => NameOf((object)element.Template)),
-                    ["hasChildren"] = hasChildren
+                    ["hasChildren"] = true
                 }
             );
         }
