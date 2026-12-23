@@ -54,6 +54,8 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    # Also named in the Trusted Publishing settings on npmjs.com: npm may refuse to publish otherwise (see README.md)
+    environment: npm
     permissions:
       id-token: write # required for npm Trusted Publishing (OIDC) — no NPM_TOKEN secret needed
 

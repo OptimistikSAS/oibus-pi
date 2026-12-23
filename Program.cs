@@ -40,6 +40,9 @@ namespace OIBusPiWindows
         // How long a command that timed out may take to stop, between two calls to the AF SDK
         private const int StopTimeoutMs = 1_000;
 
+        // Number of values of a point converted between two steps of a command (see Operation)
+        private const int ValuesPerStep = 5_000;
+
         // PI network errors after which the connection to the server is unusable: the server is disconnected (see UseServer),
         // and the next command connects it again.
         private static readonly string[] ConnectionErrorCodes = { "[-10722]", "[-10723]", "[-10733]", "[-10734]" };
@@ -50,6 +53,8 @@ namespace OIBusPiWindows
         private static readonly Dictionary<object, SharedServer> Servers = new Dictionary<object, SharedServer>();
         private static readonly Dictionary<object, int> SystemReferences = new Dictionary<object, int>();
         private static readonly ConcurrentDictionary<string, Task> LastOperationByConnection = new ConcurrentDictionary<string, Task>();
+        // The commands not ended yet, with their connection id: stopped when it is closed
+        private static readonly ConcurrentDictionary<Operation, string> PendingOperations = new ConcurrentDictionary<Operation, string>();
         private static readonly object StdoutLock = new object();
         private static StreamWriter stdout;
 
@@ -110,9 +115,30 @@ namespace OIBusPiWindows
                 return;
             }
 
+            var command = new Operation(() =>
+            {
+                if (requestId != null)
+                {
+                    WriteResponse(new Dictionary<string, object> { ["progress"] = true }, requestId);
+                }
+            });
+            if (GetString(request, "command") == "disconnect")
+            {
+                // Nothing waits for the previous commands of a connection being closed: the one running stops before its next
+                // call to the AF SDK, and the ones waiting are not run
+                foreach (var pending in PendingOperations.Where(entry => entry.Value == id))
+                {
+                    pending.Key.Stop();
+                }
+            }
+            else
+            {
+                PendingOperations[command] = id;
+            }
+
             // Only the thread reading stdin adds operations
             var previous = LastOperationByConnection.TryGetValue(id, out var last) ? last : Task.CompletedTask;
-            var operation = previous.ContinueWith(_ => ProcessRequest(request, requestId), TaskScheduler.Default);
+            var operation = previous.ContinueWith(_ => ProcessRequest(request, requestId, command), TaskScheduler.Default);
             LastOperationByConnection[id] = operation;
             // Forgotten once done, unless another command follows it: connection ids are never reused
             operation.ContinueWith(
@@ -121,18 +147,12 @@ namespace OIBusPiWindows
             );
         }
 
-        private static void ProcessRequest(Dictionary<string, object> request, string requestId)
+        private static void ProcessRequest(Dictionary<string, object> request, string requestId, Operation operation)
         {
             Dictionary<string, object> response;
-            var operation = new Operation(() =>
-            {
-                if (requestId != null)
-                {
-                    WriteResponse(new Dictionary<string, object> { ["progress"] = true }, requestId);
-                }
-            });
             try
             {
+                operation.Step();
                 var command = GetString(request, "command");
                 var id = GetString(request, "id") ?? "";
                 switch (command)
@@ -168,10 +188,19 @@ namespace OIBusPiWindows
             {
                 response = Failure(ex);
             }
-            WriteResponse(response, requestId);
+            finally
+            {
+                PendingOperations.TryRemove(operation, out _);
+            }
+            WriteLine(operation.KeepReporting(() => ToLine(response, requestId)));
         }
 
         private static void WriteResponse(Dictionary<string, object> response, string requestId)
+        {
+            WriteLine(ToLine(response, requestId));
+        }
+
+        private static string ToLine(Dictionary<string, object> response, string requestId)
         {
             string json;
             try
@@ -187,6 +216,11 @@ namespace OIBusPiWindows
                 // Always answered: the caller would otherwise wait for this response forever
                 json = Serialize(Failure(ex), requestId);
             }
+            return json;
+        }
+
+        private static void WriteLine(string json)
+        {
             lock (StdoutLock)
             {
                 stdout.WriteLine(json);
@@ -480,7 +514,7 @@ namespace OIBusPiWindows
                 var queryResult = WithFilter(new Dictionary<string, object> { ["query"] = query.Key }, query.Value);
                 try
                 {
-                    var pointObjects = sdk.FindPointsByQuery(server, query.Key);
+                    var pointObjects = sdk.FindPointsByQuery(server, query.Key, operation.Step);
                     operation.Step();
                     var queryPoints = new List<object>();
                     sdk.RecordedValues(pointObjects, startTime, endTime, pageSize, query.Value, (point, values) =>
@@ -529,6 +563,10 @@ namespace OIBusPiWindows
                 result.Add(new[] { FormatInstant(timestamp), raw, good });
                 // The least it takes: a timestamp of 24 characters, "true", a character of value and the punctuation
                 operation.AddLength(35 + (raw is string text ? text.Length : 0));
+                if (result.Count % ValuesPerStep == 0)
+                {
+                    operation.Step();
+                }
             }
             return result;
         }

@@ -185,8 +185,10 @@ namespace OIBusPiWindows
         /// with its PI point, resolved in bulk. An element met twice (an element can be referenced under several parents) is
         /// walked once; excluded attributes are left out. The elements are loaded in bulk, level by level (see LoadHierarchy).
         ///
-        /// The attributes whose PI point is not found are listed by path in `unresolved`, and the paths that could not be
-        /// walked in `errors`: the others are still returned.
+        /// The attributes whose PI point is not found are listed by path in `unresolved`, the ones that could not be read, or
+        /// whose PI Data Archive does not answer, by error in `unreadable`, and the paths that could not be walked in `errors`:
+        /// the others are still returned. The PI Data Archive of the connection lost while the points are resolved fails the
+        /// command.
         /// </summary>
         private static Dictionary<string, object> HandleAfAttributes(string id, Dictionary<string, object> request, Operation operation)
         {
@@ -211,6 +213,12 @@ namespace OIBusPiWindows
 
             public List<object> Attributes { get; } = new List<object>();
 
+            /// <summary>What could not be walked, by path</summary>
+            public List<object> Errors { get; } = new List<object>();
+
+            /// <summary>The paths of the attributes that could not be read, by error: the failure of a server concerns many of them</summary>
+            public Dictionary<string, HashSet<string>> Unreadable { get; } = new Dictionary<string, HashSet<string>>();
+
             // By path: AF objects are equal when their IDs are, and the attributes built from an attribute template may share
             // its ID from one element to the next
             public HashSet<string> SeenAttributes { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -219,6 +227,43 @@ namespace OIBusPiWindows
 
             /// <summary>The elements loaded in bulk by id, kept for as long as the walk needs them</summary>
             public Dictionary<Guid, object> LoadedElements { get; } = new Dictionary<Guid, object>();
+
+            /// <summary>Runs a part of the walk: its failure is reported at this path, and the walk goes on</summary>
+            public void Try(string path, Action part)
+            {
+                try
+                {
+                    part();
+                }
+                catch (Exception ex) when (!(ex is CommandFailedException))
+                {
+                    Errors.Add(new Dictionary<string, object> { ["path"] = path, ["error"] = Message(ex) });
+                }
+            }
+
+            /// <summary>Reads something of an attribute: its failure is reported apart, and the walk goes on</summary>
+            public void TryAttribute(object attribute, Action part)
+            {
+                try
+                {
+                    part();
+                }
+                catch (Exception ex) when (!(ex is CommandFailedException))
+                {
+                    AddUnreadable(ex, new[] { PathOf(attribute) });
+                }
+            }
+
+            public void AddUnreadable(Exception ex, IEnumerable<string> paths)
+            {
+                var error = Message(ex);
+                if (!Unreadable.TryGetValue(error, out var unreadable))
+                {
+                    unreadable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    Unreadable[error] = unreadable;
+                }
+                unreadable.UnionWith(paths);
+            }
         }
 
         private static Dictionary<string, object> AfAttributes(Connection connection, IList<string> paths, Operation operation)
@@ -226,45 +271,63 @@ namespace OIBusPiWindows
             dynamic system = ConnectedSystem(connection);
             operation.Step();
             var walk = new Walk(operation);
-            var errors = new List<object>();
             foreach (var path in paths)
             {
-                try
+                walk.Try(path, () =>
                 {
                     if (string.IsNullOrEmpty(path))
                     {
                         foreach (object database in (IEnumerable)system.Databases)
                         {
-                            CollectChildren(database, "database", walk);
+                            walk.Try(PathOf(database), () => CollectChildren(database, "database", walk));
                         }
-                        continue;
+                        return;
                     }
                     var target = FindAfObject(path, out string kind);
                     CollectChildren(target, kind, walk);
-                }
-                catch (Exception ex) when (!(ex is CommandFailedException))
-                {
-                    errors.Add(new Dictionary<string, object> { ["path"] = path, ["error"] = Message(ex) });
-                }
+                });
             }
 
-            var pointAttributes = walk.Attributes.Where(IsPiPointAttribute).ToList();
-            var points = ResolvePoints(pointAttributes, operation);
+            var pointAttributes = new List<object>();
+            foreach (var attribute in walk.Attributes)
+            {
+                walk.TryAttribute(attribute, () =>
+                {
+                    if (IsPiPointAttribute(attribute))
+                    {
+                        pointAttributes.Add(attribute);
+                    }
+                    operation.Step();
+                });
+            }
+            var points = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            var unreachable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // Not around the walk, which does not use the PI Data Archive: it would delay the reconnection of the other commands
+            UseServer(connection.Shared, () => ResolvePointsByServer(connection.Shared.Server, pointAttributes, points, unreachable, walk));
             var found = new List<object>();
             var unresolved = new List<object>();
             foreach (var attribute in pointAttributes)
             {
                 operation.Step();
-                if (points.TryGetValue(PathOf(attribute), out var point))
+                var path = PathOf(attribute);
+                if (points.TryGetValue(path, out var point))
                 {
                     found.Add(AttributeNode(attribute, point));
                 }
-                else
+                else if (!unreachable.Contains(path))
                 {
-                    unresolved.Add(PathOf(attribute));
+                    unresolved.Add(path);
                 }
             }
-            return new Dictionary<string, object> { ["attributes"] = found, ["unresolved"] = unresolved, ["errors"] = errors };
+            return new Dictionary<string, object>
+            {
+                ["attributes"] = found,
+                ["unresolved"] = unresolved,
+                ["unreadable"] = walk.Unreadable
+                    .Select(entry => new Dictionary<string, object> { ["error"] = entry.Key, ["paths"] = entry.Value.ToList() })
+                    .ToList(),
+                ["errors"] = walk.Errors
+            };
         }
 
         private static void CollectChildren(object target, string kind, Walk walk)
@@ -361,30 +424,79 @@ namespace OIBusPiWindows
                 return;
             }
             walk.Attributes.Add(attributeObject);
-            if (TryGet(() => (bool)attribute.HasChildren))
+            walk.TryAttribute(attributeObject, () =>
             {
-                foreach (object child in (IEnumerable)attribute.Attributes)
+                if ((bool)attribute.HasChildren)
                 {
-                    CollectAttribute(child, walk);
+                    foreach (object child in (IEnumerable)attribute.Attributes)
+                    {
+                        CollectAttribute(child, walk);
+                    }
                 }
-            }
+            });
         }
 
         /// <summary>The nodes of attributes, with the PI point of the ones with a PI Point data reference</summary>
         private static List<object> AttributeNodes(IList<object> attributes, Operation operation)
         {
-            var points = ResolvePoints(attributes.Where(IsPiPointAttribute).ToList(), operation);
+            // The nodes matter more than their points here: a PI Data Archive that does not answer does not hide them
+            var points = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            ResolvePoints(attributes.Where(attribute => TryGet(() => IsPiPointAttribute(attribute))).ToList(), points, operation, false);
             return attributes.Select(attribute => (object)AttributeNode(attribute, points.TryGetValue(PathOf(attribute), out var point) ? point : null)).ToList();
         }
 
         /// <summary>
-        /// The PI points of attributes with a PI Point data reference, by full AF path of the attribute, in bulk and by batches.
-        /// The attributes a bulk call did not resolve (its whole batch when it fails, so that one attribute cannot hide the
-        /// points of the others) are resolved one by one. An attribute whose point is not found is left out.
+        /// Resolves the points of attributes one PI Data Archive after the other: they may be on others than the one of the
+        /// connection. The first call that one of them does not answer gives up the rest of its attributes (`unreachable`):
+        /// each call would wait for a network timeout. Fails when the one of the connection does not answer.
         /// </summary>
-        private static IDictionary<string, object> ResolvePoints(IList<object> attributes, Operation operation)
+        private static bool ResolvePointsByServer(
+            object server,
+            IList<object> attributes,
+            IDictionary<string, object> points,
+            ISet<string> unreachable,
+            Walk walk
+        )
         {
-            var points = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            EnsureConnected(server);
+            foreach (var group in attributes.GroupBy(PointServerOf, StringComparer.OrdinalIgnoreCase))
+            {
+                var ofServer = group.ToList();
+                try
+                {
+                    ResolvePoints(ofServer, points, walk.Operation, true);
+                }
+                catch (Exception ex) when (IsConnectionError(ex))
+                {
+                    // The name does not always tell whether it is the PI Data Archive of the connection (substitution parameters,
+                    // aliases): that one is asked for a point, existing or not, and this throws when it is lost
+                    Sdk.Value.FindPointsByName(server, new List<string> { "SINUSOID" });
+                    var paths = ofServer.Select(PathOf).Where(path => !points.ContainsKey(path)).ToList();
+                    unreachable.UnionWith(paths);
+                    walk.AddUnreadable(ex, paths);
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// The PI Data Archive in the configuration of a PI Point data reference (\\server\point, each maybe followed by ? and an
+        /// ID), empty when there is none
+        /// </summary>
+        private static string PointServerOf(object attribute)
+        {
+            var configuration = TryGet(() => (string)((dynamic)attribute).ConfigString) ?? "";
+            return configuration.StartsWith(@"\\", StringComparison.Ordinal) ? configuration.Substring(2).Split('\\', '?')[0] : "";
+        }
+
+        /// <summary>
+        /// Adds the PI points of attributes with a PI Point data reference to `points`, by full AF path of the attribute, in bulk
+        /// and by batches. The attributes a bulk call did not resolve (its whole batch when it fails, so that one attribute
+        /// cannot hide the points of the others) are resolved one by one. An attribute whose point is not found is left out,
+        /// and so is one whose PI Data Archive cannot be reached, unless `failOnLostConnection` is set: this then throws.
+        /// </summary>
+        private static void ResolvePoints(IList<object> attributes, IDictionary<string, object> points, Operation operation, bool failOnLostConnection)
+        {
             for (var index = 0; index < attributes.Count; index += AttributeBatchSize)
             {
                 try
@@ -394,7 +506,7 @@ namespace OIBusPiWindows
                         points[resolved.Key] = resolved.Value;
                     }
                 }
-                catch (Exception)
+                catch (Exception ex) when (!(failOnLostConnection && IsConnectionError(ex)))
                 {
                     // Resolved one by one below
                 }
@@ -408,13 +520,19 @@ namespace OIBusPiWindows
                     continue;
                 }
                 operation.Step();
-                var point = TryGet(() => (object)((dynamic)attribute).PIPoint);
-                if (point != null)
+                try
                 {
-                    points[path] = point;
+                    object point = ((dynamic)attribute).PIPoint;
+                    if (point != null)
+                    {
+                        points[path] = point;
+                    }
+                }
+                catch (Exception ex) when (!(failOnLostConnection && IsConnectionError(ex)))
+                {
+                    // Not found
                 }
             }
-            return points;
         }
 
         private static string PathOf(object afObject)
@@ -425,8 +543,8 @@ namespace OIBusPiWindows
         private static bool IsPiPointAttribute(object attributeObject)
         {
             dynamic attribute = attributeObject;
-            var dataReference = TryGet(() => NameOf((object)attribute.DataReferencePlugIn));
-            return string.Equals(dataReference, PiPointDataReference, StringComparison.OrdinalIgnoreCase) && !TryGet(() => (bool)attribute.IsExcluded);
+            var dataReference = NameOf((object)attribute.DataReferencePlugIn);
+            return string.Equals(dataReference, PiPointDataReference, StringComparison.OrdinalIgnoreCase) && !(bool)attribute.IsExcluded;
         }
 
         private static Dictionary<string, object> DatabaseNode(object databaseObject)
