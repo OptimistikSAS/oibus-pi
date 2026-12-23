@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Threading;
 
 namespace OIBusPiWindows
 {
@@ -39,6 +40,25 @@ namespace OIBusPiWindows
             {
                 sinceLastReport.Restart();
                 reportProgress();
+            }
+        }
+
+        /// <summary>Tells the caller every second that the command goes on, while PI is no longer asked anything</summary>
+        public T KeepReporting<T>(Func<T> work)
+        {
+            using (var reported = new ManualResetEvent(false))
+            {
+                var timer = new Timer(_ => reportProgress(), null, ProgressIntervalMs, ProgressIntervalMs);
+                try
+                {
+                    return work();
+                }
+                finally
+                {
+                    // Nothing is reported once this returns
+                    timer.Dispose(reported);
+                    reported.WaitOne();
+                }
             }
         }
 

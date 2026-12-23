@@ -199,7 +199,12 @@ export interface AfAttributesResult {
   attributes: Array<AfNode>;
   /** Paths of the attributes with a PI Point data reference whose point was not found */
   unresolved: Array<string>;
-  /** The paths that could not be walked (not found, or another kind of AF object), with why */
+  /**
+   * Paths of the attributes that could not be read, or whose PI Data Archive did not answer, by error. They are left out of
+   * the other lists: whether their point exists is not known.
+   */
+  unreadable: Array<{ error: string; paths: Array<string> }>;
+  /** The paths that could not be walked (not found, another kind of AF object, a failure of the server...), with why */
   errors: Array<{ path: string; error: string }>;
 }
 
@@ -233,6 +238,7 @@ interface PiResponse {
   nodes?: Array<AfNode>;
   attributes?: Array<AfNode>;
   unresolved?: Array<string>;
+  unreadable?: Array<{ error: string; paths: Array<string> }>;
   errors?: Array<{ path: string; error: string }>;
   notFound?: Array<string>;
   pointsErrors?: Array<PiPointsError>;
@@ -411,11 +417,11 @@ export class PiBridge {
   private readonly pending = new Map<string, PendingRequest>();
   private readonly abandonedIds = new Set<string>();
   private nextRequestId = 1;
-  private startupError: Error | null = null;
   private stderr = '';
 
+  /** `binaryPath`: by default, the bundled helper, resolved (extracted and checked again under pkg) before each spawn */
   constructor(
-    private readonly binaryPath: string = resolvePiBinaryPath(),
+    private readonly binaryPath?: string,
     private readonly spawnFn: typeof spawn = spawn
   ) {}
 
@@ -435,9 +441,6 @@ export class PiBridge {
       return Promise.reject(new Error('Not connected'));
     }
     this.ensureStarted();
-    if (this.startupError) {
-      return Promise.reject(this.startupError);
-    }
     const child = this.child!;
     const requestId = String(this.nextRequestId++);
     return new Promise<PiResponse>((resolve, reject) => {
@@ -497,9 +500,8 @@ export class PiBridge {
     if (this.child) {
       return;
     }
-    this.startupError = null;
     this.stderr = '';
-    const child = this.spawnFn(this.binaryPath, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const child = this.spawnFn(this.binaryPath ?? resolvePiBinaryPath(), [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.child = child;
 
     const splitter = new LineSplitter();
@@ -536,7 +538,9 @@ export class PiBridge {
       if (this.child !== child) {
         return;
       }
-      this.startupError = error;
+      // Never started, or cannot be killed: the next command starts another one, and this one ends once its stdin is closed
+      this.child = null;
+      child.stdin.end();
       this.failAll(error);
     });
     child.on('exit', (code, signal) => {
@@ -804,12 +808,18 @@ export class PiConnection {
    * The attributes with a PI Point data reference, with their PI point, under AF objects given by their full AF path (an
    * empty path: all the databases of the PI AF Server). A database or an element is walked down (its elements, their
    * attributes and child attributes); an attribute gives itself and its child attributes. Excluded attributes are left
-   * out. A path that cannot be walked and an attribute whose point is not found are reported in the result, and the
-   * others are still returned. Walking a large hierarchy takes time, even though its elements are loaded in bulk.
+   * out. A path that cannot be walked, an attribute that cannot be read and one whose point is not found are reported in the
+   * result, and the others are still returned. The promise rejects when the PI Data Archive of the connection is lost while
+   * the points are resolved. Walking a large hierarchy takes time, even though its elements are loaded in bulk.
    */
   async afAttributes(paths: Array<string>, options: PiBrowseOptions = {}): Promise<AfAttributesResult> {
     const response = await this.request({ command: 'afAttributes', paths, timeout: options.timeout }, answerLimit(options, 'AF search'));
-    return { attributes: response.attributes ?? [], unresolved: response.unresolved ?? [], errors: response.errors ?? [] };
+    return {
+      attributes: response.attributes ?? [],
+      unresolved: response.unresolved ?? [],
+      unreadable: response.unreadable ?? [],
+      errors: response.errors ?? []
+    };
   }
 
   /** Sends a command of this connection, and rejects with the helper's error when it reports one */
@@ -824,7 +834,10 @@ export class PiConnection {
     return response;
   }
 
-  /** Closes the connection. What it is still running gets 10 s to end, then is given up: its promise rejects. */
+  /**
+   * Closes the connection. What it is still running stops before its next call to the AF SDK, and is given up when that
+   * takes more than 10 s: either way, its promise rejects.
+   */
   async disconnect(): Promise<void> {
     if (this.closed) {
       return;

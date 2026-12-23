@@ -127,7 +127,7 @@ const children = await connection.afChildren(String.raw`\\MYAFSERVER\Plant\Line 
 //    valueType: 'Double', dataReference: 'PI Point', piPoint: { name: 'FIC101.PV', server: 'MYPISERVER' } }, ...]
 
 // Every attribute with a PI Point data reference under AF paths (an empty path: all the databases), with its PI point
-const { attributes, unresolved, errors } = await connection.afAttributes([String.raw`\\MYAFSERVER\Plant\Line 1`]);
+const { attributes, unresolved, unreadable, errors } = await connection.afAttributes([String.raw`\\MYAFSERVER\Plant\Line 1`]);
 ```
 
 - `findPoints()` loads the point attributes asked by the same call (`descriptor`, `engunits`,
@@ -137,9 +137,11 @@ const { attributes, unresolved, errors } = await connection.afAttributes([String
   it, which may not be the connection's.
 - `afAttributes()` walks a database or an element down (its elements, their attributes and child
   attributes); an element referenced under several parents is walked once, and excluded attributes
-  are left out. The attributes whose point is not found are listed in `unresolved`, the paths that
-  could not be walked in `errors`: the others are still returned. The elements are loaded in bulk, level
-  by level (or one at a time with an AF SDK that cannot).
+  are left out. The attributes whose point is not found are listed in `unresolved`, the ones that could not
+  be read, or whose PI Data Archive did not answer, in `unreadable` (`{ error, paths }`, by error), and the paths
+  that could not be walked in `errors`: the others are still returned, so check the three lists. When the PI Data
+  Archive of the connection is lost while the points are resolved, the whole request fails. The elements are
+  loaded in bulk, level by level (or one at a time with an AF SDK that cannot).
 - `hasChildren` is always `true` for a database or an element: whether an element has attributes is only
   known by loading them.
 - Finding all the points of a large PI Data Archive, or walking a large hierarchy, takes time: prefer
@@ -157,7 +159,7 @@ const { attributes, unresolved, errors } = await connection.afAttributes([String
   it again. The promise then rejects with `<...> timed out: PI did not give anything for <n> ms`.
 
 Not set (or 0): no timeout. The driver itself waits 5 s more, for a helper that would not answer.
-`disconnect()` gives what the connection is still running 10 s to end.
+`disconnect()` stops what the connection is still running before its next call, and gives it up after 10 s.
 
 A call that does not return cannot be interrupted: only the end of the process running it ends it. So
 when one is still running after a timeout, the driver **retires** the helper process: the other
@@ -288,6 +290,13 @@ workflow has two jobs, so that nothing installed from npm ever runs with the rig
   `npm publish` on this tarball (scoped public package — `publishConfig.access` in `package.json` is
   already set to `"public"`). Trusted Publishing is configured for this package and for this workflow
   file name on npmjs.com.
+
+The release setup outside of this repository:
+
+- on GitHub, a ruleset on the `v*` tags, and the `npm` environment of the `publish` job with its required
+  reviewers;
+- on npmjs.com, the same environment name in the Trusted Publishing settings. npm may refuse a job whose
+  environment is not the one of its settings: the release can be run again once they match.
 
 The actions are pinned to a commit: a tag can be moved.
 

@@ -19,7 +19,7 @@ import {
 class FakeChildProcess extends EventEmitter {
   stdout = new PassThrough();
   stderr = new PassThrough();
-  stdin = Object.assign(new EventEmitter(), { write: mock.fn((_chunk: string) => true) });
+  stdin = Object.assign(new EventEmitter(), { write: mock.fn((_chunk: string) => true), end: mock.fn() });
   kill = mock.fn(() => true);
 
   respond(response: unknown): void {
@@ -404,12 +404,55 @@ describe('PiBridge', () => {
     await next;
   });
 
-  it('fails a send() issued while spawning failed', async () => {
+  it('fails the commands sent while spawning failed, and spawns again for the next one', async () => {
     const bridge = createBridge();
     const pending = bridge.send({ command: 'connect', id: 'a' });
     lastChild.emit('error', new Error('spawn ENOENT'));
     await assert.rejects(pending, { message: 'spawn ENOENT' });
-    await assert.rejects(bridge.send({ command: 'connect', id: 'a' }), { message: 'spawn ENOENT' });
+    assert.strictEqual(bridge.isRunning, false);
+
+    const next = bridge.send({ command: 'connect', id: 'a' });
+    assert.strictEqual(spawnMock.mock.calls.length, 2);
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, ok: true });
+    await next;
+  });
+
+  it('replaces a helper that cannot be killed, and closes its stdin', async () => {
+    const bridge = createBridge();
+    const pending = bridge.send({ command: 'read', id: 'a' });
+    const stuckChild = lastChild;
+    stuckChild.kill.mock.mockImplementation(() => stuckChild.emit('error', new Error('kill EPERM')));
+    stuckChild.stdin.emit('error', new Error('write EPIPE'));
+    await assert.rejects(pending, { message: 'kill EPERM' });
+    assert.strictEqual(stuckChild.stdin.end.mock.calls.length, 1);
+
+    const next = bridge.send({ command: 'read', id: 'a' });
+    assert.strictEqual(spawnMock.mock.calls.length, 2);
+    stuckChild.emit('exit', 0, null);
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, points: [] });
+    await next;
+  });
+
+  it('resolves the bundled helper again before each spawn', async () => {
+    try {
+      process.env.OIBUS_PI_WINDOWS_BINARY = 'first.exe';
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const bridge = new PiBridge(undefined, spawnMock as any);
+      const pending = bridge.send({ command: 'read', id: 'a' });
+      lastChild.emit('exit', 1, null);
+      await assert.rejects(pending);
+
+      process.env.OIBUS_PI_WINDOWS_BINARY = 'second.exe';
+      const next = bridge.send({ command: 'read', id: 'a' });
+      lastChild.respond({ requestId: lastChild.lastRequest().requestId, points: [] });
+      await next;
+      assert.deepStrictEqual(
+        spawnMock.mock.calls.map(call => call.arguments[0]),
+        ['first.exe', 'second.exe']
+      );
+    } finally {
+      delete process.env.OIBUS_PI_WINDOWS_BINARY;
+    }
   });
 
   it('stop() kills the process and rejects anything still pending', async () => {
@@ -712,17 +755,19 @@ describe('PiConnection', () => {
       requestId: request.requestId,
       attributes: [attribute],
       unresolved: ['\\\\AF\\DB\\Pump|Speed'],
+      unreadable: [{ error: '[-10722] PINET: Timeout on PI RPC or System Call', paths: ['\\\\AF\\DB\\Pump|Old'] }],
       errors: [{ path: '\\\\AF\\DB\\Gone', error: '"\\\\AF\\DB\\Gone" not found on the PI AF Server' }]
     });
     assert.deepStrictEqual(await result, {
       attributes: [attribute],
       unresolved: ['\\\\AF\\DB\\Pump|Speed'],
+      unreadable: [{ error: '[-10722] PINET: Timeout on PI RPC or System Call', paths: ['\\\\AF\\DB\\Pump|Old'] }],
       errors: [{ path: '\\\\AF\\DB\\Gone', error: '"\\\\AF\\DB\\Gone" not found on the PI AF Server' }]
     });
 
     const empty = connection.afAttributes([]);
     lastChild.respond({ requestId: lastChild.lastRequest().requestId });
-    assert.deepStrictEqual(await empty, { attributes: [], unresolved: [], errors: [] });
+    assert.deepStrictEqual(await empty, { attributes: [], unresolved: [], unreadable: [], errors: [] });
   });
 
   it('the browse methods reject with the error of the helper, and once the connection is closed', async () => {

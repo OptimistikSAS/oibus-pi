@@ -147,8 +147,13 @@ namespace OIBusPiWindows
         /// </summary>
         public IList<object> FindPointsByFilter(object server, string nameFilter, string sourceFilter, IList<string> attributeNames, Action onPoint)
         {
+            return Receive(Invoke(findPointsByFilter, server, nameFilter, sourceFilter, attributeNames), onPoint);
+        }
+
+        private static IList<object> Receive(object enumerable, Action onPoint)
+        {
             var points = new List<object>();
-            foreach (var point in (IEnumerable)Invoke(findPointsByFilter, server, nameFilter, sourceFilter, attributeNames) ?? new object[0])
+            foreach (var point in (IEnumerable)enumerable ?? new object[0])
             {
                 onPoint();
                 points.Add(point);
@@ -203,11 +208,11 @@ namespace OIBusPiWindows
 
         /// <summary>
         /// The points matching a PI point query (see AVEVA's "PIPoint Query Syntax"). A query without attribute name, such as
-        /// <c>sinus*</c>, searches the point names.
+        /// <c>sinus*</c>, searches the point names. <c>onPoint</c> is called for each of them as it is received.
         /// </summary>
-        public IList<object> FindPointsByQuery(object server, string query)
+        public IList<object> FindPointsByQuery(object server, string query, Action onPoint)
         {
-            return ToList(Invoke(findPointsByQuery, server, query, false, null, exactMatch));
+            return Receive(Invoke(findPointsByQuery, server, query, false, null, exactMatch), onPoint);
         }
 
         /// <summary>
